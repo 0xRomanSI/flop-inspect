@@ -1,0 +1,27 @@
+{
+  "name": "flop-doctor",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Keyless, read-only operational diagnostics CLI for the FLOP Network ecosystem (humans and AI agents)",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "flop-doctor": "./bin/flop-doctor.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@polkadot/api": "17.0.1"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "SKILL.md",
+    "llms.txt",
+    "LICENSE"
+  ]
+}

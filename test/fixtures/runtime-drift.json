@@ -1,0 +1,13 @@
+{
+  "checkedAt": "2026-12-02T04:00:00.000Z",
+  "chain": {
+    "chainName": "FLOP Testnet",
+    "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+    "finalizedNumber": "590000",
+    "bestNumber": "590001",
+    "timestampMs": 1796184000000,
+    "specName": "flop-testnet",
+    "specVersion": 1014099,
+    "transactionVersion": 2
+  }
+}

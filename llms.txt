@@ -1,0 +1,25 @@
+# flop-doctor
+
+> Keyless, read-only operational diagnostics CLI for the FLOP Network ecosystem.
+
+## Contract
+- Read-only: yes (never signs, never submits transactions, never accesses private keys or keystores)
+- Output modes: `human` (default), `--json` (pretty deterministic JSON), `--output agent` (single-line canonical JSON)
+- Schema: `flop-doctor/v1` (inspect programmatically with `flop-doctor schema --output agent`)
+- Exit codes: `0` ok/warn, `1` blocked (or warn with `--strict`), `2` invalid input / unsafe URL, `3` fatal upstream unavailability
+
+## Commands
+- `flop-doctor check [--address <ss58>] [--budget <flop>] [--channel <id>] [--model <slug>] [--output agent]`
+- `flop-doctor network [--output agent]`
+- `flop-doctor faucet [--address <ss58>] [--output agent]`
+- `flop-doctor offers [--budget <flop>] [--model <slug>] [--probe-miners] [--output agent]`
+- `flop-doctor wallet <ss58> [--output agent]`
+- `flop-doctor channel <0x_channel_id> [--address <ss58>] [--output agent]`
+- `flop-doctor runtime [--sdk-version <ver>] [--check-dir <dir>] [--output agent]`
+- `flop-doctor diagnose (--error <text> | --file <path> | --stdin) [--output agent]`
+- `flop-doctor schema [--output agent]`
+
+## Security Model
+- Enforces HTTPS/WSS, disables HTTP redirects (`redirect: 'error'`), caps response sizes, and blocks loopback, RFC1918, link-local, metadata, and private DNS-resolved IPs (SSRF protection).
+- Strips ANSI escape sequences and control characters from untrusted external text.
+- Separates confirmed on-chain/first-party facts (`confirmed`) from heuristics (`likely`) and missing evidence (`unknown`).

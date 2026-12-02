@@ -1,0 +1,108 @@
+{
+  "checkedAt": "2026-12-02T02:00:00.000Z",
+  "chain": {
+    "chainName": "FLOP Testnet",
+    "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+    "finalizedNumber": "560000",
+    "bestNumber": "560001",
+    "timestampMs": 1796176800000,
+    "specName": "flop-testnet",
+    "specVersion": 1014042,
+    "transactionVersion": 2,
+    "voucherCutoffBlock": "448897"
+  },
+  "wallets": {
+    "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj": {
+      "freePlancks": "5000000000000000000",
+      "nonce": "4",
+      "voucherBalance": "0"
+    }
+  },
+  "channels": {
+    "0x1111111111111111111111111111111111111111111111111111111111111111": {
+      "state": "Open",
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "openedAt": "558000",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000"
+    },
+    "0x2222222222222222222222222222222222222222222222222222222222222222": {
+      "state": "Absent"
+    },
+    "0x3333333333333333333333333333333333333333333333333333333333333333": {
+      "state": "Absent"
+    }
+  },
+  "blocks": {
+    "557000": [
+      {
+        "tx": "0xaaaa000000000000000000000000000000000000000000000000000000000001",
+        "height": 557000,
+        "events": [
+          { "name": "system.ExtrinsicSuccess", "args": [] },
+          {
+            "name": "computeChannel.TimedOutRefunded",
+            "args": [
+              "0x2222222222222222222222222222222222222222222222222222222222222222",
+              "900000000000000000"
+            ]
+          }
+        ]
+      }
+    ],
+    "440000": [
+      {
+        "tx": "0xbbbb000000000000000000000000000000000000000000000000000000000002",
+        "height": 440000,
+        "events": [
+          { "name": "system.ExtrinsicSuccess", "args": [] },
+          {
+            "name": "computeChannel.Settled",
+            "args": [
+              "0x3333333333333333333333333333333333333333333333333333333333333333",
+              "750000000000000000"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "http": {
+    "https://testnet.flopscan.io/api/compute-channels": {
+      "status": 200,
+      "data": {
+        "data": [
+          {
+            "channelId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "status": "Open",
+            "openedBlock": 558000,
+            "statusBlockNumber": 558000
+          },
+          {
+            "channelId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "status": "TimedOutRefunded",
+            "openedBlock": 555000,
+            "statusBlockNumber": 557000
+          }
+        ]
+      }
+    },
+    "https://testnet.flopscan.io/api/compute-channels/0x2222222222222222222222222222222222222222222222222222222222222222": {
+      "status": 200,
+      "data": {
+        "status": "TimedOutRefunded",
+        "statusBlockNumber": 557000,
+        "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj"
+      }
+    },
+    "https://testnet.flopscan.io/api/compute-channels/0x3333333333333333333333333333333333333333333333333333333333333333": {
+      "status": 200,
+      "data": {
+        "status": "Settled",
+        "statusBlockNumber": 440000,
+        "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj"
+      }
+    }
+  }
+}

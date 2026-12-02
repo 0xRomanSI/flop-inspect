@@ -1,0 +1,106 @@
+{
+  "checkedAt": "2026-12-02T03:05:00.000Z",
+  "chain": {
+    "chainName": "FLOP Testnet",
+    "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+    "finalizedNumber": "558400",
+    "bestNumber": "558402",
+    "timestampMs": 1796180700000,
+    "specName": "flop-testnet",
+    "specVersion": 1014042,
+    "transactionVersion": 2,
+    "voucherCutoffBlock": "448897",
+    "basePerTurn": "1"
+  },
+  "feeMultiplier": {
+    "samples": [
+      "1200000000000000000",
+      "2560000000000000000",
+      "4860000000000000000",
+      "4860000000000000000",
+      "12000000000000000000"
+    ]
+  },
+  "models": {
+    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "verified": true,
+      "status": "Verified",
+      "modelName": "qwen/qwen3-14b",
+      "version": "1",
+      "pricePerGn": "20000000000"
+    }
+  },
+  "http": {
+    "https://gateway.testnet.flop.network/health": {
+      "status": 200,
+      "data": {
+        "status": "ok",
+        "network": {
+          "observed_genesis_hash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+        }
+      }
+    },
+    "https://gateway.testnet.flop.network/v1/models": {
+      "status": 200,
+      "data": {
+        "data": [{ "id": "qwen/qwen3-14b" }]
+      }
+    },
+    "https://faucet.flop.network/chain": {
+      "status": 200,
+      "data": {
+        "network": "testnet",
+        "chain": "FLOP Testnet",
+        "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+      }
+    },
+    "https://faucet.flop.network/limits": {
+      "status": 200,
+      "data": {
+        "network": "testnet",
+        "stale": false,
+        "asOf": "2026-12-02T03:04:50.000Z",
+        "faucet": {
+          "status": "open",
+          "signer": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw",
+          "agent": {
+            "grantFlop": 1,
+            "refillFlop": 10,
+            "rolling24hCapFlop": 10,
+            "rolloverRequiresSpend": true
+          }
+        }
+      }
+    },
+    "https://faucet.flop.network/health": {
+      "status": 200,
+      "data": {
+        "live": true,
+        "ready": true,
+        "dependencies": {
+          "signing": { "ok": true, "held": false },
+          "funding": { "ok": true }
+        }
+      }
+    },
+    "https://flopmesh.com/api/session-offers": {
+      "status": 200,
+      "data": {
+        "data": [
+          {
+            "endpoint": "https://miner-a.example.org",
+            "model_slug": "qwen/qwen3-14b",
+            "offer": {
+              "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+              "modelHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "minEscrow": "3500000000000000000",
+              "expiry": "558600",
+              "maxDuration": "1200",
+              "nonce": "11"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

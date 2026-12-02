@@ -1,0 +1,47 @@
+{
+  "checkedAt": "2026-12-02T01:00:00.000Z",
+  "chain": {
+    "chainName": "FLOP Testnet",
+    "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+    "finalizedNumber": "558000",
+    "bestNumber": "558001",
+    "timestampMs": 1796173200000,
+    "specName": "flop-testnet",
+    "specVersion": 1014042,
+    "transactionVersion": 2,
+    "basePerTurn": "1"
+  },
+  "feeMultiplier": {
+    "samples": ["1000000000000000000"]
+  },
+  "models": {
+    "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "verified": true,
+      "status": "Verified",
+      "modelName": "qwen/qwen3-8b",
+      "version": "1",
+      "pricePerGn": "20000000000"
+    }
+  },
+  "http": {
+    "https://flopmesh.com/api/session-offers": {
+      "status": 200,
+      "data": {
+        "data": [
+          {
+            "endpoint": "https://miner-low.example.org",
+            "model_slug": "qwen/qwen3-8b",
+            "offer": {
+              "miner": "5EB8LxedQnjXWYWqFdpnpZPHXvZUAQsTeWW1oT1ngrwE5mYj",
+              "modelHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "minEscrow": "20000000001",
+              "expiry": "559000",
+              "maxDuration": "1200",
+              "nonce": "1"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

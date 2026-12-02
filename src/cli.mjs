@@ -1,0 +1,376 @@
+// CLI parser, command dispatcher, and safe orchestration for flop-doctor.
+
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { getProfile, listNetworks } from './profiles.mjs';
+import { canonicalJson, sanitizeText, toPlanck } from './format.mjs';
+import { buildReport, exitCodeForReport, SCHEMA_DOC } from './model.mjs';
+import { UnsafeUrlError, validateExternalUrl } from './net.mjs';
+import {
+  createFixtureProvider,
+  createLiveProvider,
+  validateAddress,
+  validateChannelId,
+  ValidationError,
+} from './chain.mjs';
+import { checkNetwork } from './checks/network.mjs';
+import { checkRuntime } from './checks/runtime.mjs';
+import { checkFaucet } from './checks/faucet.mjs';
+import { checkOffers } from './checks/offers.mjs';
+import { checkChannel } from './checks/channel.mjs';
+import { checkWallet } from './checks/wallet.mjs';
+import { diagnoseErrorInput } from './checks/diagnose.mjs';
+import { renderHumanReport } from './render.mjs';
+
+const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+export const HELP_TEXT = `flop-doctor v${PKG.version} — Keyless, read-only operational diagnostics for FLOP Network
+
+Usage:
+  flop-doctor <command> [options]
+
+Commands:
+  check       Run combined network, runtime, faucet, offers, and optional wallet/channel checks
+  network     Check pinned genesis, finality lag, fee multiplier congestion, cutoff, and gateway
+  faucet      Check faucet readiness (distinguishes sponsor exhaustion from agent lane)
+  offers      Discover active offers, compute tariff-safe & fee-scaled escrow, check budget fit
+  wallet      Inspect wallet balance, nonce, active/stuck channels, and voucher attribution
+  channel     Inspect ComputeChannel state, timeout/finalize eligibility, and settlement proof
+  runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
+  diagnose    Classify FLOP error messages, HTTP 402/503 payloads, or AggregateError JSON offline
+  schema      Print machine-readable JSON schema, exit codes, and output contract
+
+Global options:
+  --network <testnet|devnet>   Target network profile (default: testnet)
+  --output <human|json|agent>  Output format ('agent' = compact single-line deterministic JSON)
+  --json                       Shorthand for --output json
+  --strict                     Exit 1 on warnings as well as failures
+  --timeout <ms>               Network read timeout in ms (1000..60000, default: 20000)
+  --fixture <path>             Run offline against a JSON fixture file
+  --rpc <wss-url>              Override WSS RPC endpoint (must be public wss://)
+  --no-color                   Disable ANSI color in human output
+  -h, --help                   Show help
+  -v, --version                Show version
+
+Command-specific options:
+  --address <ss58>             Wallet SS58 address (for check, faucet, channel)
+  --budget <flop>              Session budget in FLOP (for check, offers)
+  --model <slug>               Filter offers by model slug substring (for check, offers)
+  --prompt-bytes <n>           Estimated prompt size in bytes (default: 1024)
+  --max-tokens <n>             Estimated output tokens (default: 640)
+  --indexer <https-url>        Override/add offer indexer URL (repeatable)
+  --probe-miners               Perform bounded read-only GET /health probes on top safe miner endpoints
+  --channel <0x...>            Channel ID to include in 'check'
+  --sdk-version <semver>       Evaluate a specific @flop-labs/sdk version in 'runtime'
+  --check-dir <path>           Inspect package.json/node_modules/pyproject.toml in a directory
+  --error <text>               Error string or JSON to classify in 'diagnose'
+  --file <path>                Read error text or JSON from file in 'diagnose'
+  --stdin                      Read error text or JSON from stdin in 'diagnose'
+
+Exit codes:
+  0  ok (or warn when --strict is omitted)
+  1  blocked (fail finding, or warn with --strict)
+  2  invalid CLI usage, invalid address/channel ID, or unsafe URL
+  3  fatal upstream unavailability preventing verification`;
+
+const VALUE_FLAGS = new Set([
+  'network', 'output', 'timeout', 'fixture', 'rpc',
+  'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
+  'channel', 'sdk-version', 'check-dir', 'error', 'file',
+]);
+
+export function parseArgs(argv) {
+  const positionals = [];
+  const flags = { indexers: [] };
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '-h' || token === '--help') {
+      flags.help = true;
+    } else if (token === '-v' || token === '--version') {
+      flags.version = true;
+    } else if (token === '--json') {
+      flags.output = 'json';
+    } else if (token === '--strict') {
+      flags.strict = true;
+    } else if (token === '--no-color') {
+      flags.noColor = true;
+    } else if (token === '--probe-miners') {
+      flags.probeMiners = true;
+    } else if (token === '--stdin') {
+      flags.stdin = true;
+    } else if (token.startsWith('--')) {
+      const eq = token.indexOf('=');
+      const name = eq >= 0 ? token.slice(2, eq) : token.slice(2);
+      if (!VALUE_FLAGS.has(name)) {
+        throw new ValidationError(`Unknown flag --${name}`);
+      }
+      const value = eq >= 0 ? token.slice(eq + 1) : argv[++i];
+      if (value === undefined) {
+        throw new ValidationError(`Flag --${name} requires a value`);
+      }
+      if (name === 'indexer') {
+        flags.indexers.push(value);
+      } else {
+        flags[name] = value;
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+
+  const command = positionals[0] ?? (flags.help || flags.version ? null : 'check');
+  return { command, positionals: positionals.slice(1), flags };
+}
+
+function parsePositiveInt(raw, name, min, max) {
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    throw new ValidationError(`--${name} must be an integer between ${min} and ${max}`);
+  }
+  return num;
+}
+
+function mergeCheckOutputs(results) {
+  const findings = [];
+  const data = {};
+  const errors = [];
+  for (const res of results) {
+    if (!res) continue;
+    findings.push(...(res.findings ?? []));
+    Object.assign(data, res.data ?? {});
+    errors.push(...(res.errors ?? []));
+  }
+  return { findings, data, errors };
+}
+
+export async function runCli(argv, { stdout = process.stdout, stderr = process.stderr, stdinText = null } = {}) {
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (error) {
+    stderr.write(`${error.message}\n`);
+    return 2;
+  }
+
+  const { command, positionals, flags } = parsed;
+  if (flags.help) {
+    stdout.write(`${HELP_TEXT}\n`);
+    return 0;
+  }
+  if (flags.version) {
+    stdout.write(`${PKG.version}\n`);
+    return 0;
+  }
+
+  const outputMode = flags.output ?? 'human';
+  if (!['human', 'json', 'agent'].includes(outputMode)) {
+    stderr.write(`Invalid --output mode ${JSON.stringify(outputMode)}; expected human, json, or agent\n`);
+    return 2;
+  }
+
+  if (command === 'schema') {
+    if (outputMode === 'human') {
+      stdout.write(`${canonicalJson(SCHEMA_DOC, true)}\n`);
+    } else {
+      stdout.write(`${canonicalJson(SCHEMA_DOC, outputMode === 'json')}\n`);
+    }
+    return 0;
+  }
+
+  const validCommands = new Set(['check', 'network', 'faucet', 'offers', 'wallet', 'channel', 'runtime', 'diagnose']);
+  if (!validCommands.has(command)) {
+    stderr.write(`Unknown command ${JSON.stringify(command)}. Run --help for usage.\n`);
+    return 2;
+  }
+
+  let profile;
+  try {
+    profile = getProfile(flags.network ?? 'testnet');
+  } catch (error) {
+    stderr.write(`${error.message}\n`);
+    return 2;
+  }
+
+  const timeoutMs = flags.timeout !== undefined ? parsePositiveInt(flags.timeout, 'timeout', 1000, 60000) : 20_000;
+  const promptBytes = flags['prompt-bytes'] !== undefined ? parsePositiveInt(flags['prompt-bytes'], 'prompt-bytes', 1, 1_000_000) : 1024;
+  const maxTokens = flags['max-tokens'] !== undefined ? parsePositiveInt(flags['max-tokens'], 'max-tokens', 1, 100_000) : 640;
+
+  // Validate inputs upfront (exit 2 on bad address/channel/budget/URL)
+  let address = flags.address ?? null;
+  let channelId = flags.channel ?? null;
+  if (command === 'wallet') {
+    address = positionals[0] ?? address;
+    if (!address) {
+      stderr.write('Usage: flop-doctor wallet <ss58-address>\n');
+      return 2;
+    }
+  }
+  if (command === 'channel') {
+    channelId = positionals[0] ?? channelId;
+    if (!channelId) {
+      stderr.write('Usage: flop-doctor channel <0x-channel-id>\n');
+      return 2;
+    }
+  }
+
+  try {
+    if (address) {
+      const checked = await validateAddress(address, profile.ss58Format);
+      address = checked.address;
+    }
+    if (channelId) {
+      channelId = validateChannelId(channelId);
+    }
+    if (flags.budget !== undefined) {
+      toPlanck(flags.budget);
+    }
+    if (flags.rpc) {
+      await validateExternalUrl(flags.rpc, { protocols: ['wss:'] });
+    }
+    for (const idx of flags.indexers) {
+      await validateExternalUrl(idx, { protocols: ['https:'] });
+    }
+  } catch (error) {
+    if (error instanceof ValidationError || error instanceof UnsafeUrlError || /Invalid FLOP decimal/.test(error?.message)) {
+      stderr.write(`${error.message}\n`);
+      return 2;
+    }
+    stderr.write(`${sanitizeText(error?.message, 200)}\n`);
+    return 2;
+  }
+
+  // Offline diagnose does not need RPC or fixture provider
+  if (command === 'diagnose') {
+    let rawInput = flags.error ?? (positionals.length ? positionals.join(' ') : '');
+    if (flags.file) {
+      try {
+        rawInput = readFileSync(resolve(flags.file), 'utf8').slice(0, 256 * 1024);
+      } catch (error) {
+        stderr.write(`Could not read --file: ${sanitizeText(error?.message, 160)}\n`);
+        return 2;
+      }
+    } else if (flags.stdin) {
+      rawInput = stdinText !== null ? stdinText : readFileSync(0, 'utf8').slice(0, 256 * 1024);
+    }
+    const result = diagnoseErrorInput(rawInput);
+    const report = buildReport({
+      command: 'diagnose',
+      network: profile.network,
+      sourceMode: 'offline',
+      ...result,
+    });
+    emitReport(report, outputMode, { noColor: flags.noColor, stdout });
+    return exitCodeForReport(report, { strict: Boolean(flags.strict) });
+  }
+
+  // Build live or fixture provider
+  let provider;
+  let fixtureCheckedAt = undefined;
+  let fixtureNow = Date.now();
+  if (flags.fixture) {
+    try {
+      const fixtureData = JSON.parse(readFileSync(resolve(flags.fixture), 'utf8'));
+      fixtureCheckedAt = fixtureData.checkedAt;
+      if (fixtureCheckedAt) {
+        const ms = Date.parse(fixtureCheckedAt);
+        if (Number.isFinite(ms)) fixtureNow = ms;
+      }
+      provider = createFixtureProvider(fixtureData, { profile });
+    } catch (error) {
+      stderr.write(`Invalid --fixture JSON: ${sanitizeText(error?.message, 160)}\n`);
+      return 2;
+    }
+  } else {
+    provider = createLiveProvider({
+      profile,
+      rpcUrl: flags.rpc ?? null,
+      timeoutMs,
+    });
+  }
+
+  let report;
+  try {
+    let result;
+    if (command === 'network') {
+      result = await checkNetwork({ provider, profile, now: fixtureNow });
+    } else if (command === 'runtime') {
+      result = await checkRuntime({
+        provider,
+        profile,
+        sdkVersion: flags['sdk-version'] ?? null,
+        checkDir: flags['check-dir'] ?? null,
+      });
+    } else if (command === 'faucet') {
+      result = await checkFaucet({ provider, profile, address, now: fixtureNow });
+    } else if (command === 'offers') {
+      result = await checkOffers({
+        provider,
+        profile,
+        indexers: flags.indexers.length ? flags.indexers : null,
+        budgetFlop: flags.budget ?? null,
+        modelFilter: flags.model ?? null,
+        promptBytes,
+        maxTokens,
+        probeMiners: Boolean(flags.probeMiners),
+      });
+    } else if (command === 'wallet') {
+      result = await checkWallet({ provider, profile, address });
+    } else if (command === 'channel') {
+      result = await checkChannel({ provider, profile, channelId, address });
+    } else if (command === 'check') {
+      const netRes = await checkNetwork({ provider, profile, now: fixtureNow });
+      if (netRes.errors.some(e => e.fatal) || netRes.snapshot?.genesisMismatch) {
+        result = netRes;
+      } else {
+        const subTasks = [
+          checkRuntime({
+            provider,
+            profile,
+            sdkVersion: flags['sdk-version'] ?? null,
+            checkDir: flags['check-dir'] ?? null,
+          }),
+          checkFaucet({ provider, profile, address, now: fixtureNow }),
+          checkOffers({
+            provider,
+            profile,
+            indexers: flags.indexers.length ? flags.indexers : null,
+            budgetFlop: flags.budget ?? null,
+            modelFilter: flags.model ?? null,
+            promptBytes,
+            maxTokens,
+            probeMiners: Boolean(flags.probeMiners),
+          }),
+        ];
+        if (address) subTasks.push(checkWallet({ provider, profile, address }));
+        if (channelId) subTasks.push(checkChannel({ provider, profile, channelId, address }));
+        const parts = await Promise.all(subTasks);
+        result = mergeCheckOutputs([netRes, ...parts]);
+      }
+    }
+
+    report = buildReport({
+      command,
+      network: profile.network,
+      sourceMode: provider.sourceMode,
+      checkedAt: fixtureCheckedAt ?? new Date().toISOString(),
+      ...result,
+    });
+  } finally {
+    await provider.close();
+  }
+
+  emitReport(report, outputMode, { noColor: flags.noColor, stdout });
+  return exitCodeForReport(report, { strict: Boolean(flags.strict) });
+}
+
+function emitReport(report, outputMode, { noColor, stdout }) {
+  if (outputMode === 'agent') {
+    stdout.write(`${canonicalJson(report, false)}\n`);
+  } else if (outputMode === 'json') {
+    stdout.write(`${canonicalJson(report, true)}\n`);
+  } else {
+    const color = Boolean(stdout.isTTY && !noColor && !process.env.NO_COLOR);
+    stdout.write(`${renderHumanReport(report, { color })}\n`);
+  }
+}

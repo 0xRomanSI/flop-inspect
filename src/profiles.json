@@ -1,0 +1,144 @@
+{
+  "testnet": {
+    "network": "testnet",
+    "chainId": "flop_testnet",
+    "chainName": "FLOP Testnet",
+    "runtimeSpecName": "flop-testnet",
+    "genesisHash": "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",
+    "rpcWss": "wss://testnet.flop.network/",
+    "rpcHttps": "https://testnet.flop.network/",
+    "explorer": "https://testnet.flopscan.io",
+    "gateway": "https://gateway.testnet.flop.network",
+    "broker": "https://broker.testnet.flop.network",
+    "faucet": {
+      "url": "https://faucet.flop.network",
+      "signer": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw",
+      "claimPath": "/v1/testnet/agent-claims",
+      "grantFlop": 1,
+      "refillFlop": 10,
+      "rolling24hCapFlop": 10,
+      "cooldownSeconds": 86400
+    },
+    "defaultIndexers": [
+      "https://flopmesh.com"
+    ],
+    "voucherAssets": {
+      "agent": "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee"
+    },
+    "ss58Format": 42,
+    "decimals": 18,
+    "transactionVersion": 2,
+    "sdkCompatibility": {
+      "defaultSdk": "@flop-labs/sdk@0.14.1",
+      "packages": [
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.14.1",
+          "transactionVersion": 2,
+          "supportedSpecVersions": [
+            1013000, 1014000, 1014001, 1014002, 1014003, 1014004, 1014005,
+            1014007, 1014008, 1014009, 1014010, 1014011, 1014012, 1014013,
+            1014014, 1014015, 1014016, 1014017, 1014018, 1014019, 1014020,
+            1014021, 1014022, 1014023, 1014024, 1014025, 1014026, 1014027,
+            1014029, 1014031, 1014034, 1014035, 1014037, 1014038, 1014039,
+            1014040, 1014041, 1014042
+          ],
+          "notes": "Requires explicit maxDurationSeconds (defaults to 3600 blocks when omitted); supports RetainedMint on runtime 1014042."
+        },
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.14.0",
+          "transactionVersion": 2,
+          "supportedSpecVersions": [
+            1013000, 1014000, 1014001, 1014002, 1014003, 1014004, 1014005,
+            1014007, 1014008, 1014009, 1014010, 1014011, 1014012, 1014013,
+            1014014, 1014015, 1014016, 1014017, 1014018, 1014019, 1014020,
+            1014021, 1014022, 1014023, 1014024, 1014025, 1014026, 1014027,
+            1014029, 1014031, 1014034, 1014035, 1014037, 1014038, 1014039,
+            1014040, 1014041, 1014042
+          ],
+          "notes": "Supports runtime 1014042 and RetainedMint."
+        },
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.13.1",
+          "transactionVersion": 2,
+          "maxQualifiedSpecVersion": 1014041,
+          "notes": "Predates 1014042 RetainedMint voucher pallets."
+        },
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.12.1",
+          "transactionVersion": 2,
+          "maxQualifiedSpecVersion": 1014039,
+          "notes": "Qualified up to runtime 1014039."
+        },
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.11.0",
+          "transactionVersion": 2,
+          "maxQualifiedSpecVersion": 1014035,
+          "notes": "Qualified up to runtime 1014035."
+        },
+        {
+          "name": "@flop-labs/cli",
+          "version": "0.10.5",
+          "transactionVersion": 2,
+          "maxQualifiedSpecVersion": 1014042,
+          "notes": "Supports testnet runtime 1014042 and --output agent."
+        },
+        {
+          "name": "flop-sdk",
+          "version": "0.5.0",
+          "transactionVersion": 2,
+          "maxQualifiedSpecVersion": 1014042,
+          "notes": "Python SDK supporting runtime 1014042 and HTLC path."
+        }
+      ]
+    }
+  },
+  "devnet": {
+    "network": "devnet",
+    "chainId": "flop_devnet",
+    "chainName": "FLOP Devnet",
+    "runtimeSpecName": "tzkv-runtime",
+    "genesisHash": null,
+    "rpcWss": "wss://rpc.devnet.flop.network",
+    "rpcHttps": "https://rpc.devnet.flop.network",
+    "explorer": null,
+    "gateway": "https://gateway.devnet.flop.network",
+    "broker": "https://broker.devnet.flop.network",
+    "faucet": {
+      "url": "https://faucet.devnet.flop.network",
+      "signer": null,
+      "claimPath": null,
+      "grantFlop": null,
+      "refillFlop": null,
+      "rolling24hCapFlop": null,
+      "cooldownSeconds": null
+    },
+    "defaultIndexers": [],
+    "voucherAssets": {},
+    "ss58Format": 42,
+    "decimals": 18,
+    "transactionVersion": 2,
+    "sdkCompatibility": {
+      "defaultSdk": "@flop-labs/sdk@0.14.1",
+      "packages": [
+        {
+          "name": "@flop-labs/sdk",
+          "version": "0.14.1",
+          "transactionVersion": 2,
+          "supportedSpecVersions": [
+            1013000, 1014000, 1014001, 1014002, 1014003, 1014004, 1014005,
+            1014007, 1014008, 1014009, 1014010, 1014011, 1014012, 1014013,
+            1014014, 1014015, 1014016, 1014017, 1014018, 1014019, 1014020,
+            1014021, 1014022, 1014023, 1014024, 1014025, 1014026, 1014027,
+            1014029, 1014031, 1014034, 1014035, 1014037, 1014038, 1014039,
+            1014040, 1014041, 1014042
+          ]
+        }
+      ]
+    }
+  }
+}
