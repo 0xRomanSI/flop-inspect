@@ -24,4 +24,5 @@ export const REFERENCE_OFFERS = { modelFilter: 'qwen/qwen2.5-7b-instruct', budge
   promptBytes: 1024, maxTokens: 640 };
 
 // A small census prefix keeps the capture small while exercising paged key reads.
-export const REFERENCE_CENSUS = { maxRecords: 500 };
+// A pinned block keeps the replayed census reproducible: the same block hash fixes the sampling offset.
+export const REFERENCE_CENSUS = { maxRecords: 500, atBlock: 770000n };

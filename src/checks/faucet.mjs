@@ -71,7 +71,9 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
   const health = healthRes.data && typeof healthRes.data === 'object' ? healthRes.data : {};
 
   if (!chainRes.ok || !limitsRes.ok || !chain.genesisHash || !limits.faucet?.status) {
-    errors.push({ source: 'faucet', fatal: true, message: 'Missing or invalid faucet identity or limits response.' });
+    // A response arrived but lacks required fields: attributable to the service only when it answered.
+    errors.push({ source: 'faucet', fatal: true, origin: chainRes.ok && limitsRes.ok ? 'upstream' : 'unknown',
+      message: 'Missing or invalid faucet identity or limits response.' });
     return { findings, data, errors };
   }
 
@@ -97,7 +99,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     (!health.signer || health.signer === profile.faucet.signer));
   if (!signerMatches) {
     findings.push(finding({
-      code: 'FAUCET_SIGNER_MISMATCH',
+      code: 'FAUCET_SIGNER_MISMATCH', origin: 'unknown',
       category: 'faucet',
       severity: 'warn',
       confidence: 'confirmed',
@@ -153,7 +155,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
 
   if (signingHeld) {
     findings.push(finding({
-      code: 'FAUCET_SIGNING_HELD',
+      code: 'FAUCET_SIGNING_HELD', origin: 'upstream',
       category: 'faucet',
       severity: 'fail',
       confidence: 'confirmed',
@@ -164,7 +166,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     }));
   } else if (sponsorOnlyGap && agentLaneReady && health.ready === false) {
     findings.push(finding({
-      code: 'FAUCET_SPONSOR_EXHAUSTED_AGENT_OPEN',
+      code: 'FAUCET_SPONSOR_EXHAUSTED_AGENT_OPEN', origin: 'upstream',
       category: 'faucet',
       severity: 'warn',
       confidence: 'confirmed',
@@ -178,7 +180,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     }));
   } else if (!healthReady || limits.claimService?.indexerReady === false) {
     findings.push(finding({
-      code: 'FAUCET_HEALTH_DEGRADED',
+      code: 'FAUCET_HEALTH_DEGRADED', origin: 'upstream',
       category: 'faucet',
       severity: 'fail',
       confidence: 'confirmed',
@@ -191,7 +193,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
 
   if (laneStatus !== 'open') {
     findings.push(finding({
-      code: 'FAUCET_LANE_NOT_OPEN',
+      code: 'FAUCET_LANE_NOT_OPEN', origin: 'upstream',
       category: 'faucet',
       severity: 'fail',
       confidence: 'confirmed',
@@ -204,7 +206,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
 
   if (!fresh) {
     findings.push(finding({
-      code: 'FAUCET_DATA_STALE',
+      code: 'FAUCET_DATA_STALE', origin: 'upstream',
       category: 'faucet',
       severity: 'warn',
       confidence: 'confirmed',
@@ -229,7 +231,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
 
   if (faucetLimits.funded === false) {
     findings.push(finding({
-      code: 'FAUCET_FUNDING_LOW', category: 'faucet', severity: 'warn', confidence: 'confirmed',
+      code: 'FAUCET_FUNDING_LOW', origin: 'upstream', category: 'faucet', severity: 'warn', confidence: 'confirmed',
       title: 'Faucet reports insufficient funding',
       summary: 'The limits snapshot reports funded=false. Recheck the latest public status before relying on a grant.',
     }));

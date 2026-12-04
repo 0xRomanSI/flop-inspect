@@ -125,14 +125,14 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
   const lag = snapshot.bestNumber === null ? null : snapshot.bestNumber - snapshot.finalizedNumber;
   if (lag === null || lag < 0n || snapshot.specVersion === null || snapshot.timestampMs === null) {
     findings.push(finding({
-      code: 'RPC_FINALIZED_EVIDENCE_PARTIAL', category: 'network', severity: 'warn', confidence: 'unknown',
+      code: 'RPC_FINALIZED_EVIDENCE_PARTIAL', origin: 'unknown', category: 'network', severity: 'warn', confidence: 'unknown',
       title: 'Some public chain observations are incomplete or inconsistent',
       summary: 'Check the best height, finalized runtime and finalized timestamp in the chain report.',
     }));
   }
   if (lag > 32n) {
     findings.push(finding({
-      code: 'FINALITY_LAG_HIGH',
+      code: 'FINALITY_LAG_HIGH', origin: 'upstream',
       category: 'network',
       severity: 'fail',
       confidence: 'confirmed',
@@ -143,7 +143,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     }));
   } else if (lag > 16n) {
     findings.push(finding({
-      code: 'FINALITY_LAG_ELEVATED',
+      code: 'FINALITY_LAG_ELEVATED', origin: 'upstream',
       category: 'network',
       severity: 'warn',
       confidence: 'confirmed',
@@ -158,23 +158,23 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     const ageMs = now - snapshot.timestampMs;
     if (ageMs > 120_000) {
       findings.push(finding({
-        code: 'HEAD_TIMESTAMP_STALE',
+        code: 'HEAD_TIMESTAMP_STALE', origin: 'upstream',
         category: 'network',
         severity: 'fail',
-        confidence: 'confirmed',
+        confidence: 'likely',
         title: 'Finalized block timestamp is stale',
-        summary: `Finalized block timestamp is ${Math.round(ageMs / 1000)}s behind wall clock.`,
+        summary: `Finalized block timestamp is ${Math.round(ageMs / 1000)}s behind the local clock. A wrong local clock produces the same reading.`,
         evidence: { ageSeconds: Math.round(ageMs / 1000) },
         recommendations: ['Wait for fresh block finalization before opening time-bounded offers.'],
       }));
     } else if (ageMs > 40_000) {
       findings.push(finding({
-        code: 'HEAD_TIMESTAMP_LAGGING',
+        code: 'HEAD_TIMESTAMP_LAGGING', origin: 'upstream',
         category: 'network',
         severity: 'warn',
-        confidence: 'confirmed',
+        confidence: 'likely',
         title: 'Finalized block timestamp is slightly behind',
-        summary: `Finalized block timestamp lags wall clock by ${Math.round(ageMs / 1000)}s.`,
+        summary: `Finalized block timestamp lags the local clock by ${Math.round(ageMs / 1000)}s. A wrong local clock produces the same reading.`,
         evidence: { ageSeconds: Math.round(ageMs / 1000) },
       }));
     }
@@ -214,7 +214,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         }));
       } else if (fee.median > FEE_ELEVATED) {
         findings.push(finding({
-          code: 'FEE_LEVEL_ELEVATED',
+          code: 'FEE_LEVEL_ELEVATED', origin: 'upstream',
           category: 'network',
           severity: 'warn',
           confidence: 'confirmed',
@@ -358,10 +358,11 @@ export async function checkServices({ provider, profile, indexers = profile.defa
               .filter(Boolean)
               .sort();
           } else {
-            errors.push({ source: 'gateway', fatal: false, message: 'Public model catalog returned an invalid or unsuccessful response.' });
+            errors.push({ source: 'gateway', fatal: false, origin: 'upstream',
+              message: 'Public model catalog returned an invalid or unsuccessful response.' });
           }
         } catch (error) {
-          errors.push({ source: 'gateway', fatal: false, message: error?.code === 'RESPONSE_TOO_LARGE'
+          errors.push({ source: 'gateway', fatal: false, origin: transportFailure(error).origin, message: error?.code === 'RESPONSE_TOO_LARGE'
             ? 'Public model catalog exceeded the response size limit.' : 'Public model catalog unavailable.' });
         }
       }

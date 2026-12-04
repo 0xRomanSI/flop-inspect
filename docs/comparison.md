@@ -24,7 +24,7 @@ The official CLI, SDK and services come first for operator actions, sessions and
 ## What only FLOP Inspect does, as of this review
 
 - **Closing-block forensics.** A `Closed` channel record is traced to the block that closed it by searching historical storage, and the outcome is confirmed from the closing event there.
-- **Network escrow census.** It counts locked and recoverable escrow across all channel records at one finalized block, with explicit completeness and a labeled uniform-sample estimate when the scan is bounded.
+- **Network escrow census.** It classifies held escrow by release path across all channel records at one finalized or pinned block, with explicit completeness and, for a bounded scan, an unbiased estimate with standard errors and a heavy-tail-aware lower bound.
 - **Honest origins.** Every finding says whether the fault is upstream, in the caller's configuration, a compatibility issue or unknown. Local network failures are never blamed on the network.
 - **SDK-bound pricing.** Cost estimates use the official worst-case turn bound and label each value an upper bound, a lower bound or unknown.
 - **Replay-tested decoding.** The decoders and transport run in tests against a recorded public Testnet capture, and any unrecorded request fails the test.

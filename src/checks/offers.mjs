@@ -163,7 +163,10 @@ export async function checkOffers({
   const catalogAvailable = catalogResponse?.ok === true && Array.isArray(catalogResponse.data?.data);
   if (profile.gateway && !catalogAvailable) {
     // Without the catalog there are no per-miner G_n rates, so every tariff bound is unknown.
-    errors.push({ source: 'gateway', fatal: false, message: catalogResponse?.failure === 'RESPONSE_TOO_LARGE'
+    errors.push({ source: 'gateway', fatal: false,
+      // A transport failure is attributed by its code; a received non-success response is the service's.
+      origin: catalogResponse?.failure ? transportFailure({ code: catalogResponse.failure }).origin : catalogResponse ? 'upstream' : 'unknown',
+      message: catalogResponse?.failure === 'RESPONSE_TOO_LARGE'
       ? 'Gateway catalog exceeded the response size limit; tariff bounds are unavailable.'
       : 'Gateway catalog unavailable; tariff bounds are unavailable.' });
   }

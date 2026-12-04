@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { getProfile } from '../src/profiles.mjs';
-import { createLiveProvider } from '../src/chain.mjs';
+import { censusOffset, createLiveProvider } from '../src/chain.mjs';
 import { checkChannel } from '../src/checks/channel.mjs';
 import { checkNetwork } from '../src/checks/network.mjs';
 import { checkWallet } from '../src/checks/wallet.mjs';
@@ -120,17 +120,25 @@ test('replay: the wallet-independent estimate reports an upper-bound total', asy
   if (estimate.data.preflight.cheapestTotalRaw) assert.equal(estimate.data.preflight.cheapestTotalKind, 'upper_bound');
 });
 
-test('replay: the escrow census pages real records and reports partial coverage with an estimate', async () => {
+test('replay: a pinned-block escrow census is reproducible from the block reference', async () => {
   const { provider, replay } = replayProvider();
   const result = await checkEscrow({ provider, ...REFERENCE_CENSUS });
   assert.deepEqual(replay.misses, []);
   const census = result.data.escrowCensus;
+  assert.deepEqual([census.block.number, census.block.basis, census.block.hashVerified], ['770000', 'pinned_block', true]);
+  assert.match(census.block.hash, /^0x[0-9a-f]{64}$/);
+  // The sampling offset is a function of the block hash alone.
+  assert.equal(census.coverage.offset, '0x' + censusOffset(census.block.hash).toString(16).padStart(32, '0'));
   assert.equal(census.coverage.recordsScanned, 500);
   assert.equal(census.coverage.complete, false);
-  assert.equal(census.extrapolation.kind, 'estimate');
-  assert.equal(census.extrapolation.keyHasher, 'Blake2_128Concat');
-  assert.ok(census.extrapolation.keySpaceCovered > 0 && census.extrapolation.keySpaceCovered < 0.01);
+  assert.ok(Object.values(census.auxiliaryMaps).every(map => map.status === 'complete'));
+  assert.equal(census.estimates.method, 'bottom_k_rank_conditioning_horvitz_thompson');
+  assert.ok(census.estimates.sampledKeySpaceFraction > 0 && census.estimates.sampledKeySpaceFraction < 0.01);
   const total = Object.values(census.classes).reduce((sum, row) => sum + row.count, 0);
   assert.equal(total, 500);
   assert.equal(census.classes.closed.escrowRaw, null);
+  // A second replay of the same pinned block yields identical observations and estimates.
+  const again = await checkEscrow({ provider: replayProvider().provider, ...REFERENCE_CENSUS });
+  assert.deepEqual(again.data.escrowCensus.observed, census.observed);
+  assert.deepEqual(again.data.escrowCensus.estimates, census.estimates);
 });

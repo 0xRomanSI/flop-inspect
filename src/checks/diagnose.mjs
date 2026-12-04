@@ -44,12 +44,124 @@ export function flattenErrorInput(rawInput) {
   return [sanitizeText(text, 16000)];
 }
 
+// The fixed vocabulary of @flop-labs/sdk 0.15.0 `sanitizeDirectSessionDiagnostics`, emitted by
+// @flop-labs/cli 0.11.0 as `diagnostics` in its SESSION_FAILED error JSON. Anything else is unrecognized.
+export const DIRECT_SESSION_VOCABULARY = {
+  failureStages: ['acknowledgement', 'session', 'settlement'],
+  recoveryStages: ['inspect_finalized', 'expire_force_open', 'timeout', 'force_settle', 'cooperative_settlement'],
+  failureCodes: ['ACK_TIMEOUT', 'TRANSACTION_FINALIZED_FAILED', 'TRANSACTION_UNCONFIRMED', 'RECONCILIATION_UNKNOWN',
+    'TERMINAL_OUTCOME', 'UNCLASSIFIED'],
+  recoveryCodes: ['FORCE_OPEN_EXPIRED', 'TIMED_OUT_REFUNDED', 'SETTLEMENT_POSTED', 'TRANSACTION_FINALIZED_FAILED',
+    'TRANSACTION_UNCONFIRMED', 'RECONCILIATION_UNKNOWN', 'TERMINAL_OUTCOME', 'UNCLASSIFIED'],
+  outcomes: ['confirmed', 'rejected', 'unknown'],
+  fundingOutcomes: ['confirmed', 'rejected', 'unknown'],
+};
+
+const own = (value, key) => value !== null && typeof value === 'object' && !Array.isArray(value)
+  ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
+const pick = (list, value) => typeof value === 'string' && list.includes(value) ? value : null;
+
+/** Find a CLI SESSION_FAILED envelope in the input. Only fixed vocabulary leaves this function. */
+export function parseDirectSessionEnvelope(rawInput) {
+  const text = String(rawInput ?? '');
+  const candidates = [text.trim()];
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first > 0 && last > first) candidates.push(text.slice(first, last + 1));
+  let root = null;
+  for (const candidate of candidates) {
+    try { root = JSON.parse(candidate); break; } catch { /* not JSON */ }
+  }
+  const envelope = [root, own(root, 'error')].find(item => own(item, 'code') === 'SESSION_FAILED');
+  if (!envelope) return null;
+  const diagnostics = own(envelope, 'diagnostics');
+  const failure = own(diagnostics, 'failure');
+  const recovery = own(diagnostics, 'recovery');
+  const v = DIRECT_SESSION_VOCABULARY;
+  const parsed = {
+    diagnosticsPresent: diagnostics !== undefined,
+    diagnosticsVersion: own(diagnostics, 'version') === 1 ? 1 : null,
+    failureStage: pick(v.failureStages, own(failure, 'stage')),
+    failureCode: pick(v.failureCodes, own(failure, 'code')),
+    recoveryStage: pick(v.recoveryStages, own(recovery, 'stage')),
+    recoveryCode: pick(v.recoveryCodes, own(recovery, 'code')),
+    recoveryOutcome: pick(v.outcomes, own(recovery, 'outcome')),
+    channelReported: /^0x[0-9a-f]{64}$/i.test(String(own(envelope, 'channel') ?? '')),
+    fundingOutcome: pick(v.fundingOutcomes, own(own(envelope, 'funding'), 'outcome')),
+  };
+  // Same rule as the SDK sanitizer: one unrecognized field invalidates the whole diagnostics object.
+  parsed.diagnosticsValid = parsed.diagnosticsVersion === 1 && [parsed.failureStage, parsed.failureCode,
+    parsed.recoveryStage, parsed.recoveryCode, parsed.recoveryOutcome].every(Boolean);
+  if (!parsed.diagnosticsValid) {
+    Object.assign(parsed, { failureStage: null, failureCode: null, recoveryStage: null, recoveryCode: null, recoveryOutcome: null });
+  }
+  return parsed;
+}
+
+function diagnoseDirectSession(envelope, add) {
+  const inspect = envelope.channelReported
+    ? 'Inspect the channel named in the CLI output with `flop-inspect channel <id>` before any retry.'
+    : 'The CLI reported no channel. Reconcile any submitted open or funding request before a retry.';
+  if (envelope.fundingOutcome === 'unknown') {
+    add('DIRECT_SESSION_FUNDING_UNCONFIRMED', 'faucet', 'unknown', 'warn', 'unknown',
+      'Testnet funding for the session is unconfirmed', 'The CLI reports that the funding request may have succeeded.',
+      ['Reconcile the original funding request and finalized transfers before requesting again.']);
+  }
+  if (!envelope.diagnosticsPresent) {
+    add('DIRECT_SESSION_FAILED_UNSTRUCTURED', 'channel', 'unknown', 'warn', 'unknown',
+      'Direct session failed without structured diagnostics',
+      'The SESSION_FAILED error carries no diagnostics object, as from a CLI before 0.11.0. The message text is classified separately.',
+      [inspect], { diagnosticsVersion: null });
+    return;
+  }
+  if (!envelope.diagnosticsValid) {
+    add('DIRECT_SESSION_DIAGNOSTICS_UNRECOGNIZED', 'channel', 'compatibility', 'warn', 'unknown',
+      'Direct session diagnostics use an unrecognized version or vocabulary',
+      'Only diagnostics version 1 with the SDK 0.15.0 vocabulary are interpreted. Nothing from the object is reported.',
+      [inspect]);
+    return;
+  }
+  const { failureStage, failureCode, recoveryStage, recoveryCode, recoveryOutcome } = envelope;
+  const evidence = { diagnosticsVersion: 1, failureStage, failureCode, recoveryStage, recoveryCode, recoveryOutcome };
+  // ACK_TIMEOUT is the SDK's finalized observation that the named miner did not acknowledge before
+  // ackDeadline. Every other failure code leaves the cause unattributed.
+  const ack = failureCode === 'ACK_TIMEOUT';
+  add('DIRECT_SESSION_FAILURE', 'channel', ack ? 'upstream' : 'unknown', 'fail', ack ? 'likely' : 'unknown',
+    ack ? 'Direct session failed: the miner did not acknowledge in time' : `Direct session failed at the ${failureStage} stage`,
+    `The CLI reports failure ${failureCode} at the ${failureStage} stage. These are the CLI's own diagnostics, not an independent chain observation.`,
+    [inspect], evidence);
+  const refund = ['FORCE_OPEN_EXPIRED', 'TIMED_OUT_REFUNDED'].includes(recoveryCode);
+  if (recoveryOutcome === 'confirmed' && refund) {
+    add('DIRECT_SESSION_RECOVERY_REFUNDED', 'channel', null, 'info', 'likely',
+      'The CLI reports a confirmed escrow refund',
+      `Recovery ${recoveryCode} via ${recoveryStage} is reported as confirmed. Verify the finalized closing event independently.`,
+      [inspect], evidence);
+  } else if (recoveryOutcome === 'confirmed' && recoveryCode === 'SETTLEMENT_POSTED') {
+    add('DIRECT_SESSION_SETTLEMENT_POSTED', 'channel', null, 'info', 'likely',
+      'The CLI reports a posted unilateral settlement',
+      'A force-settlement was posted. Escrow stays locked until finalize after the challenge window; the miner is then paid the verified tariff.',
+      [inspect], evidence);
+  } else if (recoveryOutcome === 'rejected') {
+    add('DIRECT_SESSION_RECOVERY_REJECTED', 'channel', 'unknown', 'fail', 'likely',
+      'The recovery transaction finalized as failed',
+      `Recovery via ${recoveryStage} (${recoveryCode}) was rejected on chain. Escrow may still be locked in the channel.`,
+      [inspect], evidence);
+  } else {
+    add('DIRECT_SESSION_RECOVERY_UNRESOLVED', 'channel', 'unknown', 'warn', 'unknown',
+      'The recovery outcome is unresolved',
+      `Recovery via ${recoveryStage} ended as ${recoveryOutcome} (${recoveryCode}). The outcome is not established; the channel may still hold escrow.`,
+      [inspect, 'Do not repeat a recovery or open call until finalized state is reconciled.'], evidence);
+  }
+}
+
 export function diagnoseErrorInput(rawInput) {
   const segments = flattenErrorInput(rawInput);
   const text = segments.join(' | ');
   const findings = [];
   const add = (code, category, origin, severity, confidence, title, summary, recommendations = [], evidence = {}) =>
     findings.push(finding({ code, category, origin, severity, confidence, title, summary, recommendations, evidence }));
+  const envelope = parseDirectSessionEnvelope(rawInput);
+  if (envelope) diagnoseDirectSession(envelope, add);
   const floor = extractDeclaredMinFlop(text);
   const isOpen = /\/session\/open/i.test(text);
   const http402 = /\b402\b/.test(text);
@@ -127,8 +239,8 @@ export function diagnoseErrorInput(rawInput) {
       ['Reconcile the transaction hash, finalized channel state and the original era before any retry.']);
   }
   if (/turn \d+ timed out after \d+ms/i.test(text)) {
-    add('TURN_TIMEOUT_60S', 'channel', 'upstream', 'fail', 'confirmed',
-      'Inference turn exceeded its timeout', 'The caller reports that no verified turn was returned before its deadline.',
+    add('TURN_TIMEOUT_60S', 'channel', 'unknown', 'fail', 'likely',
+      'Inference turn exceeded its timeout', 'The caller reports that no verified turn was returned before its deadline. A client-side timeout alone does not separate a slow miner from a local or transport delay.',
       ['Check miner readiness and workload size. Inspect a known channel for finalized recovery eligibility.']);
   }
   if (/RUNTIME_INCOMPATIBLE|RUNTIME_UNQUALIFIED|Unsupported runtime spec version/i.test(text)) {
@@ -157,5 +269,9 @@ export function diagnoseErrorInput(rawInput) {
       text ? 'No recognized failure reason' : 'No error text provided',
       'Provide redacted service reason codes and nested causes, or run flop-inspect check for live evidence.');
   }
-  return { findings, data: { matchedCodes: findings.map(item => item.code), segmentCount: segments.length }, errors: [] };
+  const directSession = envelope ? { diagnosticsVersion: envelope.diagnosticsVersion, failureStage: envelope.failureStage,
+    failureCode: envelope.failureCode, recoveryStage: envelope.recoveryStage, recoveryCode: envelope.recoveryCode,
+    recoveryOutcome: envelope.recoveryOutcome, fundingOutcome: envelope.fundingOutcome, channelReported: envelope.channelReported } : null;
+  return { findings, data: { matchedCodes: findings.map(item => item.code), segmentCount: segments.length,
+    ...(directSession ? { directSession } : {}) }, errors: [] };
 }

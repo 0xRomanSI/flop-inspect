@@ -41,7 +41,7 @@ Commands:
   offers      Compare gateway catalog, sampled offers and verified chain checks
   preflight   Estimate paid session opening affordability with public wallet and fee evidence
   estimate    Estimate one-turn session cost from signed offers and the SDK tariff bound, no wallet needed
-  escrow      Census of finalized ComputeChannel escrow: active, recoverable and stuck funds (bounded)
+  escrow      Census of finalized ComputeChannel escrow by release path, at the head or a pinned block (bounded)
   wallet      Inspect finalized balance, nonce, voucher holdings and available channel hints
   channel     Inspect ComputeChannel state, recovery eligibility, and the located closing event
   runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
@@ -78,7 +78,9 @@ Command-specific options:
   --max-records <n>            Channel records the escrow census reads (default: 10000, max: 50000)
   --sdk-version <semver>       Evaluate a specific @flop-labs/sdk version in 'runtime'
   --check-dir <path>           Inspect package.json/node_modules/pyproject.toml in a directory
-  --at-block <height>          Check this finalized block for the closing event instead of searching
+  --at-block <height>          channel/check: check this finalized block for the closing event
+                               escrow: take the census at this finalized block (needs historical state)
+  --at-hash <0x...>            escrow: pin the census block by hash, or verify the --at-block hash
   --error <text>               Redacted error string or JSON to classify in 'diagnose'
   --stdin                      Read error text or JSON from stdin in 'diagnose'
   --evidence <path>            Bounded public receipt or checkpoint JSON file
@@ -93,7 +95,7 @@ Exit codes:
 const VALUE_FLAGS = new Set([
   'network', 'output', 'timeout', 'fixture', 'rpc',
   'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
-  'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'evidence', 'trust', 'compare-rpc', 'max-records',
+  'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'at-hash', 'evidence', 'trust', 'compare-rpc', 'max-records',
 ]);
 
 export function parseArgs(argv) {
@@ -216,7 +218,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     return 2;
   }
 
-  let timeoutMs, promptBytes, maxTokens, maxRecords, atBlock = null;
+  let timeoutMs, promptBytes, maxTokens, maxRecords, atBlock = null, atHash = null;
   // Validate locally. Fixture and diagnose modes do not perform DNS lookups.
   let address = flags.address ?? null;
   let channelId = flags.channel ?? null;
@@ -247,11 +249,17 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       if (!channelId) throw new ValidationError('Usage: flop-inspect channel <0x-channel-id>');
     }
     if (flags['at-block'] !== undefined) {
-      if (!['channel', 'check'].includes(command) || !channelId || !/^\d{1,10}$/.test(flags['at-block'])) {
-        throw new ValidationError('--at-block requires a channel ID and an unsigned block height');
+      if (!/^\d{1,10}$/.test(flags['at-block']) ||
+          !(command === 'escrow' || (['channel', 'check'].includes(command) && channelId))) {
+        throw new ValidationError('--at-block requires an unsigned block height, and a channel ID outside escrow');
       }
       atBlock = BigInt(flags['at-block']);
       if (atBlock > 4294967295n) throw new ValidationError('Block height exceeds u32');
+    }
+    if (flags['at-hash'] !== undefined) {
+      if (command !== 'escrow') throw new ValidationError('--at-hash is available for escrow');
+      if (!/^0x[0-9a-fA-F]{64}$/.test(flags['at-hash'])) throw new ValidationError('--at-hash requires a 0x-prefixed 32-byte hex block hash');
+      atHash = flags['at-hash'].toLowerCase();
     }
     if (flags['sdk-version'] && !/^v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]{1,24})?$/i.test(flags['sdk-version'])) {
       throw new ValidationError('--sdk-version requires an exact version');
@@ -391,7 +399,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     } else {
       const actions = { network: () => networkCheck({ light: flags.light }),
         runtime: runtimeCheck, faucet: faucetCheck, offers: offerCheck, wallet: walletCheck, channel: channelCheck,
-        escrow: () => checkEscrow({ provider, maxRecords }) };
+        escrow: () => checkEscrow({ provider, maxRecords, atBlock, atHash }) };
       result = await actions[command]();
     }
 

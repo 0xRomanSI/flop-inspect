@@ -59,3 +59,49 @@ test('a failing --compare-rpc peer is attributed to configuration on DNS failure
   const found = result.findings.find(f => f.code === 'RPC_PEER_UNAVAILABLE');
   assert.equal(found.origin, 'configuration');
 });
+
+test('unspecified findings and errors are never assumed upstream', async () => {
+  const { finding, buildReport } = await import('../src/model.mjs');
+  for (const code of ['RPC_SOMETHING_NEW', 'FAUCET_NEW_STATE', 'GATEWAY_X', 'MINER_Y', 'FEE_Z', 'OFFER_FEEDS_W']) {
+    assert.equal(finding({ code, category: 'x', severity: 'warn', confidence: 'unknown', title: '', summary: '' }).origin, 'unknown', code);
+  }
+  assert.equal(finding({ code: 'RUNTIME_X', category: 'x', severity: 'fail', confidence: 'confirmed', title: '', summary: '' }).origin, 'compatibility');
+  assert.equal(finding({ code: 'GENESIS_MISMATCH', category: 'x', severity: 'fail', confidence: 'confirmed', title: '', summary: '' }).origin, 'configuration');
+  assert.equal(finding({ code: 'RPC_X', category: 'x', severity: 'warn', confidence: 'confirmed', title: '', summary: '', origin: 'upstream' }).origin, 'upstream');
+  assert.throws(() => finding({ code: 'X', category: 'x', severity: 'warn', confidence: 'unknown', title: '', summary: '', origin: 'remote' }));
+  const report = buildReport({ command: 'network', network: 'testnet', errors: [
+    { source: 'rpc', fatal: false, message: 'a' }, { source: 'gateway', fatal: false, message: 'b', origin: 'upstream' },
+    { source: 'x', fatal: false, message: 'c', origin: 'bogus' }] });
+  assert.deepEqual(report.errors.map(error => error.origin), ['unknown', 'upstream', 'unknown']);
+});
+
+test('local limits, configuration errors, ambiguous transport and verified upstream stay distinct', () => {
+  const origin = code => transportFailure(new TransportReadError('x', code)).origin;
+  assert.equal(origin('RESPONSE_TOO_LARGE'), 'local_implementation');
+  assert.equal(origin('REDIRECT'), 'local_implementation');
+  assert.equal(origin('RPC_METHOD_REFUSED'), 'local_implementation');
+  assert.equal(origin('RPC_TIMEOUT'), 'unknown');
+  assert.equal(origin('TRANSPORT_ERROR'), 'unknown');
+  assert.equal(origin('DNS_FAILED'), 'unknown');
+  assert.equal(transportFailure(new TransportReadError('x', 'DNS_FAILED'), { userSupplied: true }).origin, 'configuration');
+  assert.equal(origin('RPC_READ_REJECTED'), 'upstream');
+  assert.equal(transportFailure(new Error('plain')).origin, 'unknown');
+});
+
+test('a client-side turn timeout is not attributed to the miner', async () => {
+  const { diagnoseErrorInput } = await import('../src/checks/diagnose.mjs');
+  const found = diagnoseErrorInput('turn 1 timed out after 60000ms').findings.find(f => f.code === 'TURN_TIMEOUT_60S');
+  assert.deepEqual([found.origin, found.confidence], ['unknown', 'likely']);
+});
+
+test('a non-success gateway catalog response is upstream; a size cap is a local limit', async () => {
+  const { checkOffers } = await import('../src/checks/offers.mjs');
+  for (const [response, expected] of [[async () => ({ ok: false, status: 500 }), 'upstream'],
+    [async () => { throw new TransportReadError('big', 'RESPONSE_TOO_LARGE'); }, 'local_implementation']]) {
+    const base = createFixtureProvider(structuredClone(fixture), { profile });
+    const provider = { ...base, fetchJson: async url => url.includes('/v1/models') ? response() : base.fetchJson(url) };
+    const result = await checkOffers({ provider, profile });
+    const error = result.errors.find(item => item.source === 'gateway');
+    assert.equal(error?.origin, expected);
+  }
+});

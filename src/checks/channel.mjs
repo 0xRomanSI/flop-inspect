@@ -1,7 +1,7 @@
 // ComputeChannel forensics: every channel state, recovery eligibility, closing-block search and
 // finalized outcome and voucher evidence.
 
-import { finding } from '../model.mjs';
+import { finding, transportFailure } from '../model.mjs';
 import { extractTerminalProof } from '../chain.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
 
@@ -17,6 +17,14 @@ const OUTCOMES = {
   degraded_refund: ['CHANNEL_DEGRADED_REFUND_CONFIRMED', 'warn', 'Channel closed via degraded-service refund (0 vouchers)'],
   toploc_inconclusive_refund: ['CHANNEL_TOPLOC_REFUND_CONFIRMED', 'warn',
     'Channel closed via TOPLOC escalation timeout refund (0 vouchers)'],
+  // Runtime 1014047 closing paths. Each is confirmed only from its event in the block that closed the record.
+  audit_data_forfeited: ['CHANNEL_AUDIT_FORFEIT_CONFIRMED', 'warn',
+    'Channel closed because no audit blob was published: the agent was refunded and the miner forfeited'],
+  transcript_voided: ['CHANNEL_TRANSCRIPT_VOIDED_CONFIRMED', 'warn',
+    'Channel closed by an unrecoverable-transcript void at the last co-signed receipt'],
+  fraud_upheld: ['CHANNEL_FRAUD_UPHELD_CONFIRMED', 'warn', 'Channel closed by an upheld fraud dispute: the miner was slashed'],
+  toploc_fraud_upheld: ['CHANNEL_TOPLOC_FRAUD_UPHELD_CONFIRMED', 'warn',
+    'Channel closed by an upheld TOPLOC mismatch: the miner was slashed'],
 };
 
 const text = value => value === undefined || value === null ? null : value.toString();
@@ -37,7 +45,8 @@ export async function checkChannel({
   try {
     snapshot = await provider.getSnapshot();
   } catch (error) {
-    errors.push({ source: 'rpc', fatal: true, message: sanitizeText(error?.message, 200) });
+    errors.push({ source: 'rpc', fatal: true, origin: transportFailure(error, { userSupplied: Boolean(provider.rpcOverridden) }).origin,
+      message: sanitizeText(error?.message, 200) });
     return { findings, data, errors };
   }
   if (snapshot.genesisMismatch) {
@@ -193,7 +202,7 @@ export async function checkChannel({
   let proof = null;
   let evidenceRead = false;
   if (height !== null && height > finalized) {
-    errors.push({ source: 'blockEvidence', fatal: atBlock !== null, message: 'The requested block is beyond the finalized head.' });
+    errors.push({ source: 'blockEvidence', fatal: atBlock !== null, origin: 'configuration', message: 'The requested block is beyond the finalized head.' });
   } else if (height !== null) {
     try {
       const rows = await provider.getBlockEvidence(height);
@@ -270,13 +279,21 @@ export async function checkChannel({
       agentVoucherRecipient: p.voucherRecipient,
       minerPaidFlop: p.minerPaid === null ? null : formatFlop(p.minerPaid, 18),
       burnedFlop: p.burned === null ? null : formatFlop(p.burned, 18),
+      minerSlashedFlop: p.slashed === null || p.slashed === undefined ? null : formatFlop(p.slashed, 18),
+      // The fraud events do not carry the refunded amount; it is reported as unresolved, not as zero.
+      refundAmountBasis: p.refunded !== null ? 'event' : ['fraud_upheld', 'toploc_fraud_upheld'].includes(p.outcome)
+        ? 'not_in_event' : 'not_applicable',
       aggregateGn: p.aggregateGn?.toString() ?? null,
       cooperative: p.cooperative,
     };
     const [code, severity, title] = OUTCOMES[p.outcome] ?? ['CHANNEL_CLOSED_OUTCOME_UNRESOLVED', 'warn',
       'Closing event is not recognized by this version'];
     const where = p.tx ? `tx ${p.tx}` : 'block hook';
-    const refund = p.refunded !== null && !p.paid ? `, refunding ${formatFlop(p.refunded, 4)} FLOP. Recovery fees are separate` : '';
+    const refund = p.refunded !== null && (!p.paid || p.outcome === 'transcript_voided')
+      ? `, refunding ${formatFlop(p.refunded, 4)} FLOP${p.outcome === 'transcript_voided' ? ` and paying the miner ${formatFlop(p.minerPaid ?? 0n, 4)} FLOP` : ''}. Recovery fees are separate`
+      : ['fraud_upheld', 'toploc_fraud_upheld'].includes(p.outcome)
+        ? `. The event records a ${formatFlop(p.slashed ?? 0n, 4)} FLOP slash and does not state the agent refund, so the refunded amount stays unresolved`
+        : '';
     push({
       code, severity, confidence: 'confirmed', title,
       summary: `Finalized ${p.eventName} confirmed at block ${p.block} (${where})${refund}.`,
@@ -335,7 +352,7 @@ export async function checkChannel({
         return data.channel.explorerHint;
       }
       if (res.status !== 404) {
-        errors.push({ source: 'explorer', fatal: false, message: `Channel hint unavailable (HTTP ${res.status}).` });
+        errors.push({ source: 'explorer', fatal: false, origin: 'upstream', message: `Channel hint unavailable (HTTP ${res.status}).` });
       }
     } catch {
       errors.push({ source: 'explorer', fatal: false, message: 'Channel hint endpoint unavailable.' });

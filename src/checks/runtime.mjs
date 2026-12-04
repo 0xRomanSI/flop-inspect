@@ -2,7 +2,7 @@
 
 import { readBoundedFile } from '../input.mjs';
 import { join, resolve } from 'node:path';
-import { finding } from '../model.mjs';
+import { finding, transportFailure } from '../model.mjs';
 import { sanitizeText } from '../format.mjs';
 
 // The bundled SDK is pinned exactly in package.json and npm-shrinkwrap.json; keep this in step.
@@ -80,7 +80,8 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
   try {
     snapshot = await provider.getSnapshot();
   } catch (error) {
-    errors.push({ source: 'rpc', fatal: true, message: sanitizeText(error?.message, 200) });
+    errors.push({ source: 'rpc', fatal: true, origin: transportFailure(error, { userSupplied: Boolean(provider.rpcOverridden) }).origin,
+      message: sanitizeText(error?.message, 200) });
     return { findings, data, errors };
   }
 

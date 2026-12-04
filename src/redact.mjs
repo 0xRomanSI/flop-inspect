@@ -1,4 +1,10 @@
+import { DIRECT_SESSION_VOCABULARY } from './checks/diagnose.mjs';
+
 // A shareable projection. Only enumerated fields cross this boundary.
+//
+// Block heights tied to one channel (its closing block, a deadline of the most overdue channel) are
+// quasi-identifiers: with the outcome, a block explorer finds the channel. They never cross. Block
+// references of the chain head and of an aggregate census stay, because they make a report reproducible.
 const metrics = {
   chain: ['finalizedNumber', 'bestNumber', 'finalityLagBlocks', 'specVersion', 'transactionVersion'],
   feeMultiplier: ['sampleCount', 'requestedSamples', 'min', 'max', 'median', 'medianRaw'],
@@ -7,23 +13,33 @@ const metrics = {
   offersSummary: ['totalOffers', 'rejected', 'withinBudget', 'failedPages', 'partial',
     'signaturesVerified', 'passesSampledChainChecks', 'conflictingNonces', 'pagesRead', 'rowsScanned', 'tariffKnown', 'scanComplete'],
   preflight: ['chainBlocked', 'mode', 'status', 'feeCongestion', 'cheapestTotalKind'],
-  escrowCensus: ['finalizedBlock', 'totalsBasis', 'lockedEscrowFlop', 'recoverableNowCount', 'recoverableNowEscrowFlop',
-    'fullRefundEligibleEscrowFlop', 'recoverableDistinctAgents', 'maxBlocksOverdue'],
+  escrowCensus: ['finalizedBlock', 'totalsBasis', 'lockedEscrowFlop', 'actionableNowCount', 'actionableNowEscrowFlop',
+    'fullRefundEligibleEscrowFlop', 'settlementMinerPayableFlop', 'disputedEscrowFlop'],
   runtime: ['specVersion', 'transactionVersion', 'expectedTransactionVersion'],
-  terminalProof: ['block', 'outcome', 'paid', 'cooperative', 'authenticatedFinality', 'stateInclusionVerified',
+  terminalProof: ['outcome', 'paid', 'cooperative', 'authenticatedFinality', 'stateInclusionVerified',
     'receiptSignatureVerified'],
   receipt: ['signatureValid', 'channelKeyBound', 'transcriptVerified', 'authenticatedFinality'],
   readiness: ['signatureValid', 'endpointAuthorized'],
   checkpoint: ['block', 'authenticatedFinality', 'stateInclusionVerified'],
   channel: ['onChainState', 'finalizedBlock', 'terminalBlockBasis'],
   voucherCampaign: ['status', 'expiresAtMs'],
+  directSession: ['diagnosticsVersion', 'failureStage', 'failureCode', 'recoveryStage', 'recoveryCode', 'recoveryOutcome',
+    'fundingOutcome', 'channelReported'],
 };
 // Text fields cross the boundary only as one of these fixed values. Chain-provided text never does.
+const ds = DIRECT_SESSION_VOCABULARY;
 const enums = {
+  'directSession.failureStage': ds.failureStages,
+  'directSession.failureCode': ds.failureCodes,
+  'directSession.recoveryStage': ds.recoveryStages,
+  'directSession.recoveryCode': ds.recoveryCodes,
+  'directSession.recoveryOutcome': ds.outcomes,
+  'directSession.fundingOutcome': ds.fundingOutcomes,
   'channel.onChainState': ['Open', 'Settling', 'Closed', 'PendingAck', 'Absent'],
   'channel.terminalBlockBasis': ['user_supplied', 'storage_search', 'explorer_hint'],
   'terminalProof.outcome': ['settled', 'forward_settled', 'timeout_refund', 'force_open_expired',
-    'degraded_refund', 'toploc_inconclusive_refund'],
+    'degraded_refund', 'toploc_inconclusive_refund', 'audit_data_forfeited', 'transcript_voided', 'fraud_upheld',
+    'toploc_fraud_upheld'],
   'voucherCampaign.status': ['active', 'expired', 'closed', 'never_enabled'],
   'preflight.mode': ['wallet', 'estimate'],
   'preflight.status': ['blocked', 'estimated', 'estimated_affordable', 'inconclusive'],

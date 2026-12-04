@@ -90,15 +90,24 @@ assert.match(census.finalizedBlock, /^\d+$/);
 assert.ok(census.coverage.recordsScanned <= maxRecords, 'Census read past --max-records');
 assert.equal(census.totalsBasis, census.coverage.complete ? 'observed_complete' : 'observed_lower_bound');
 assert.match(census.lockedEscrowRaw, /^\d+$/);
-assert.ok(BigInt(census.recoverableNowEscrowRaw) <= BigInt(census.lockedEscrowRaw), 'Recoverable exceeds locked escrow');
+assert.match(census.block.hash ?? '', /^0x[0-9a-f]{64}$/, 'Census block hash missing');
+assert.equal(census.block.basis, 'finalized_head');
+assert.match(census.coverage.offset ?? '', /^0x[0-9a-f]{32}$/, 'Census offset missing');
+const actionable = BigInt(census.observed.actionableNow.escrowRaw);
+assert.ok(actionable <= BigInt(census.lockedEscrowRaw), 'Actionable exceeds locked escrow');
+assert.ok(BigInt(census.observed.fullAgentRefund.escrowRaw) <= actionable, 'Full-refund escrow exceeds actionable escrow');
+assert.ok(Object.values(census.auxiliaryMaps).every(map => ['complete', 'truncated', 'unavailable'].includes(map.status)));
 if (census.coverage.complete) {
-  assert.equal(census.extrapolation, null, 'A complete census must not extrapolate');
+  assert.equal(census.estimates, null, 'A complete census must not estimate');
   assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
 } else {
   assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_PARTIAL'));
-  if (census.extrapolation) {
-    assert.equal(census.extrapolation.kind, 'estimate');
-    assert.ok(census.extrapolation.keySpaceCovered > 0 && census.extrapolation.keySpaceCovered < 1);
+  if (census.estimates?.available) {
+    assert.equal(census.estimates.method, 'bottom_k_rank_conditioning_horvitz_thompson');
+    assert.ok(census.estimates.sampledKeySpaceFraction > 0 && census.estimates.sampledKeySpaceFraction < 1);
+    const locked = census.estimates.lockedEscrow;
+    assert.ok(BigInt(locked.lower95OneSidedRaw) >= BigInt(census.lockedEscrowRaw), 'Lower bound below the observation');
+    assert.ok(BigInt(locked.lower95OneSidedRaw) <= BigInt(locked.estimateRaw));
   }
 }
 assert.ok(!escrow.findings.some(f => f.code === 'ESCROW_STATE_UNRECOGNIZED'), 'Unknown ComputeChannel state in live data');

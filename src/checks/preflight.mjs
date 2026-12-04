@@ -14,9 +14,24 @@ const MAX_CANDIDATES = 12;
 export async function assessPreflight({ provider, address = null, offers = [], budgetFlop = null, networkFindings = [] }) {
   const mode = address ? 'wallet' : 'estimate';
   const budget = budgetFlop == null ? null : toPlanck(budgetFlop);
+  const errors = [];
+  // In wallet mode the wallet and the existential deposit are required reads: a failure is reported
+  // as a fatal source error (exit 3), never folded into an inconclusive warning.
+  const read = async (source, run) => {
+    try {
+      const value = await run();
+      if (value === null || value === undefined) throw new Error('empty');
+      return value;
+    } catch {
+      errors.push({ source, fatal: true, origin: 'unknown',
+        message: source === 'walletState' ? 'The finalized wallet state could not be read.'
+          : 'The existential deposit could not be read.' });
+      return null;
+    }
+  };
   const [wallet, deposit] = address ? await Promise.all([
-    provider.getWalletState(address).catch(() => null),
-    provider.getExistentialDeposit().catch(() => null),
+    read('walletState', () => provider.getWalletState(address)),
+    read('existentialDeposit', () => provider.getExistentialDeposit()),
   ]) : [null, null];
 
   const candidates = offers.slice(0, MAX_CANDIDATES).map(offer => {
@@ -24,9 +39,21 @@ export async function assessPreflight({ provider, address = null, offers = [], b
     const fee = offer.openFeeRaw == null ? null : BigInt(offer.openFeeRaw);
     const total = fee === null ? null : escrow + fee;
     const tariffKnown = offer.tariff?.kind === 'upper_bound';
-    const walletCanCover = !wallet ? null : escrow > wallet.spendable ? false
-      : total !== null && deposit !== null ? total <= wallet.spendable && total + deposit <= wallet.free : null;
+    // false = definitively cannot cover; null = not decidable from the evidence read.
+    let walletCanCover = null;
+    if (wallet) {
+      if (escrow > wallet.spendable || (deposit !== null && escrow + deposit > wallet.free)) walletCanCover = false;
+      else if (total !== null && deposit !== null) walletCanCover = total <= wallet.spendable && total + deposit <= wallet.free;
+    }
     const budgetCanCover = budget === null ? null : escrow > budget ? false : total !== null ? total <= budget : null;
+    const rejectedBy = [
+      ...(offer.admission === 'blocked' ? ['admission'] : []),
+      ...(walletCanCover === false ? ['wallet'] : []),
+      ...(budgetCanCover === false ? ['budget'] : []),
+    ];
+    const complete = offer.admission === 'passes_sampled_chain_checks' && tariffKnown && total !== null;
+    const qualified = !rejectedBy.length && complete && (mode === 'estimate' || walletCanCover === true) &&
+      (budget === null || budgetCanCover === true);
     return {
       miner: offer.miner, modelHash: offer.modelHash, slug: offer.slug ?? null, admission: offer.admission,
       escrowRaw: String(escrow), escrowFlop: formatFlop(escrow, 6),
@@ -37,6 +64,8 @@ export async function assessPreflight({ provider, address = null, offers = [], b
       totalKind: total === null ? 'unknown' : tariffKnown ? 'upper_bound' : 'lower_bound',
       tariffEstimateAvailable: tariffKnown,
       walletCanCover, budgetCanCover, serviceReadiness: offer.serviceReadiness,
+      // rejected: at least one definitive failure; qualified: complete and covered; unresolved: neither.
+      verdict: rejectedBy.length ? 'rejected' : qualified ? 'qualified' : 'unresolved', rejectedBy,
     };
   });
 
@@ -45,34 +74,59 @@ export async function assessPreflight({ provider, address = null, offers = [], b
   const congestion = networkFindings.map(item => CONGESTION[item.code]).find(Boolean) ?? null;
   const chainBlocked = blockingNetwork.length > 0;
   const blockReasons = [...blockingNetwork.map(code => `network:${code}`)];
-  if (candidates.length && candidates.every(row => row.admission === 'blocked')) blockReasons.push('all_candidates_fail_admission');
-  if (candidates.length && candidates.every(row => row.walletCanCover === false)) blockReasons.push('wallet_cannot_cover_any_candidate');
-  if (candidates.length && candidates.every(row => row.budgetCanCover === false)) blockReasons.push('budget_cannot_cover_any_candidate');
-  const usable = row => row.admission === 'passes_sampled_chain_checks' && row.tariffEstimateAvailable && row.totalRaw !== null;
-  const estimated = candidates.filter(usable);
-  const affordable = estimated.filter(row => (mode === 'estimate' || row.walletCanCover === true) &&
-    (budget === null || row.budgetCanCover === true));
+  const tally = reason => candidates.filter(row => row.rejectedBy.includes(reason)).length;
+  const rejections = { admission: tally('admission'), wallet: tally('wallet'), budget: tally('budget') };
+  const rejected = candidates.filter(row => row.verdict === 'rejected');
+  const qualified = candidates.filter(row => row.verdict === 'qualified');
+  const unresolved = candidates.filter(row => row.verdict === 'unresolved');
+  // Each candidate is judged on its own: a set is blocked when every candidate fails at least one
+  // definitive gate, even when the reasons differ between candidates.
+  if (candidates.length && rejected.length === candidates.length) {
+    blockReasons.push('every_candidate_rejected');
+    for (const [reason, n] of Object.entries(rejections)) if (n === candidates.length) {
+      blockReasons.push({ admission: 'all_candidates_fail_admission', wallet: 'wallet_cannot_cover_any_candidate',
+        budget: 'budget_cannot_cover_any_candidate' }[reason]);
+    }
+  }
+  const walletReadFailed = mode === 'wallet' && (!wallet || deposit === null);
 
   let status;
   if (blockReasons.length) status = 'blocked';
-  else if (mode === 'estimate') status = estimated.length ? 'estimated' : 'inconclusive';
-  else status = affordable.length ? 'estimated_affordable' : 'inconclusive';
-  const cheapest = [...(mode === 'estimate' ? estimated : affordable)]
+  else if (walletReadFailed) status = 'inconclusive';
+  else if (qualified.length) status = mode === 'estimate' ? 'estimated' : 'estimated_affordable';
+  else status = 'inconclusive';
+  const cheapest = [...qualified]
     .sort((a, b) => BigInt(a.totalRaw) < BigInt(b.totalRaw) ? -1 : BigInt(a.totalRaw) > BigInt(b.totalRaw) ? 1 : 0)[0] ?? null;
 
+  const breakdown = `${candidates.length} candidate(s): ${qualified.length} qualified, ${rejected.length} rejected` +
+    `${rejected.length ? ` (admission ${rejections.admission}, wallet ${rejections.wallet}, budget ${rejections.budget}; a candidate can fail several)` : ''}, ${unresolved.length} unresolved.`;
+  const missing = [
+    ...(unresolved.some(row => row.admission !== 'passes_sampled_chain_checks') ? ['sampled admission'] : []),
+    ...(unresolved.some(row => !row.tariffEstimateAvailable) ? ['the tariff bound'] : []),
+    ...(unresolved.some(row => row.totalRaw === null) ? ['the opening fee quote'] : []),
+    ...(mode === 'wallet' && unresolved.some(row => row.walletCanCover === null) ? ['wallet coverage'] : []),
+    ...(budget !== null && unresolved.some(row => row.budgetCanCover === null) ? ['budget coverage'] : []),
+  ];
   const spec = {
     blocked: ['PREFLIGHT_BLOCKED', 'fail', 'likely', 'Paid inference preflight found a blocking condition',
-      `Blocking: ${blockReasons.join(', ')}.`],
+      `Blocking: ${blockReasons.join(', ')}. ${chainBlocked ? '' : breakdown}`],
     estimated: ['PREFLIGHT_COST_ESTIMATE', 'info', 'likely', 'One-turn cost estimated without a wallet',
-      cheapest ? `Lowest upper bound: ${cheapest.totalFlop} FLOP (escrow ${cheapest.escrowFlop} plus an illustrative opening fee) on ${cheapest.slug ?? cheapest.modelHash}. ${estimated.length} of ${candidates.length} candidate(s) have a complete estimate.` : ''],
+      cheapest ? `Lowest upper bound: ${cheapest.totalFlop} FLOP (escrow ${cheapest.escrowFlop} plus an illustrative opening fee) on ${cheapest.slug ?? cheapest.modelHash}${budget !== null ? ' within the budget' : ''}. ${breakdown}` : ''],
     estimated_affordable: ['PREFLIGHT_ESTIMATED_AFFORDABLE', 'info', 'likely', 'A sampled candidate fits the opening estimate',
-      `${affordable.length} candidate(s) fit the wallet${budget !== null ? ' and budget' : ''}; the lowest upper bound is ${cheapest?.totalFlop} FLOP.`],
+      `${qualified.length} candidate(s) fit the wallet${budget !== null ? ' and budget' : ''}; the lowest upper bound is ${cheapest?.totalFlop} FLOP. ${breakdown}`],
     inconclusive: ['PREFLIGHT_INCONCLUSIVE', 'warn', 'unknown', 'Paid inference cost or readiness remains unconfirmed',
-      'No candidate has a complete estimate: admission, the tariff bound or the opening fee quote is missing.'],
+      walletReadFailed ? 'The wallet state or existential deposit could not be read, so affordability is undetermined.'
+        : !candidates.length ? 'No candidate offer was available to evaluate.'
+          : `No candidate is both complete and covered. ${breakdown} Unresolved candidates lack ${missing.join(', ') || 'a complete estimate'}.`],
   }[status];
   const findings = [finding({
     code: spec[0], category: 'preflight', severity: spec[1], confidence: spec[2], title: spec[3],
+    // Only the caller's own budget and wallet are configuration; admission and chain blocks are not attributed.
+    origin: status === 'blocked' ? (!chainBlocked && rejections.admission === 0 ? 'configuration' : 'unknown')
+      : status === 'inconclusive' ? 'unknown' : null,
     summary: `${spec[4]} Settlement and recovery fees, endpoint admission, available capacity and delivery remain separate.`,
+    evidence: { candidates: candidates.length, qualified: qualified.length, rejected: rejected.length,
+      unresolved: unresolved.length, rejections },
     recommendations: status === 'inconclusive'
       ? ['Check runtime, catalog pricing and quote availability. Recheck fresh offers immediately before any spending decision.'] : [],
   })];
@@ -89,10 +143,12 @@ export async function assessPreflight({ provider, address = null, offers = [], b
       mode, status, address, budgetRaw: budget?.toString() ?? null,
       spendableRaw: wallet?.spendable?.toString() ?? null, existentialDepositRaw: deposit?.toString() ?? null,
       chainBlocked, blockReasons, feeCongestion: congestion,
+      candidateCount: candidates.length, qualifiedCount: qualified.length, rejectedCount: rejected.length,
+      unresolvedCount: unresolved.length, rejections,
       cheapestTotalRaw: cheapest?.totalRaw ?? null, cheapestTotalKind: cheapest?.totalKind ?? null,
       excludes: ['settlement_fees', 'recovery_fees', 'multi_turn_sessions', 'endpoint_admission', 'capacity'],
       candidates,
     } },
-    errors: [],
+    errors,
   };
 }

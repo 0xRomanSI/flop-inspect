@@ -1,8 +1,9 @@
 // Keyless Substrate read adapter and offline fixture provider.
 // Strictly read-only: no transaction signing, no key loading, no extrinsic submission.
 
-import { hexToU8a, u8aToHex } from '@polkadot/util';
-import { checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
+import { hexToU8a, stringToU8a, u8aConcat, u8aToHex } from '@polkadot/util';
+import { blake2AsU8a, checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
+import { TWO_128 } from './census-stats.mjs';
 import { safeFetchJson, TransportReadError } from './net.mjs';
 import { openRpc } from './rpc.mjs';
 import { readPublicSnapshot, readPublicFees, comparePublicFinality } from './public-chain.mjs';
@@ -215,43 +216,175 @@ function censusRow(channelIdHex, ch) {
   };
 }
 
+export class CensusBlockError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = 'CensusBlockError';
+    this.code = code;
+  }
+}
+
 /**
- * Enumerate ComputeChannel.Channels at one finalized block in key order, `pageSize` records per page,
- * up to `maxRecords`. Each page costs two reads (keys, then values). `complete` is true only when the
- * enumeration provably reached the end.
+ * The census visits keys from an offset derived from the census block hash. Channel IDs are chosen
+ * by agents (an agent-selected nonce enters the ID hash), so a fixed starting point could be targeted
+ * by grinding IDs into it. The block hash is unknown when any record at that block was created, and
+ * it is public, so the sample is reproducible from the block reference alone.
  */
-export async function readChannelCensus(at, { maxRecords = 10_000, pageSize = 250 } = {}) {
+export const CENSUS_OFFSET_DOMAIN = 'flop-inspect/census-offset/v1';
+export function censusOffset(blockHashHex) {
+  return BigInt(u8aToHex(blake2AsU8a(u8aConcat(stringToU8a(CENSUS_OFFSET_DOMAIN), hexToU8a(blockHashHex)), 128)));
+}
+/** The Blake2_128 hash in a Blake2_128Concat map key: 32 hex characters after the 32-byte prefix. */
+export const storageKeyHash = keyHex => BigInt('0x' + keyHex.slice(2 + 64, 2 + 64 + 32));
+const rankFrom = (hash, offset) => (hash - offset + TWO_128) % TWO_128;
+
+/**
+ * Read up to `maxRecords` entries of a Blake2_128Concat map in rank order (H - offset) mod 2^128,
+ * then one more key, whose rank is the bottom-k threshold. `page(startKey, size)` returns entries
+ * with keys strictly greater than `startKey`, ascending. `complete` is true only when the walk
+ * provably wrapped around to the offset.
+ */
+export async function enumerateFromOffset({ page, prefixHex, offset, maxRecords, pageSize = 250 }) {
+  const records = [];
+  let pages = 0;
+  let threshold = null;
+  let complete = false;
+  let wrapped = false;
+  let cursor = prefixHex + offset.toString(16).padStart(32, '0');
+  for (;;) {
+    const want = records.length < maxRecords ? Math.min(pageSize, maxRecords - records.length) : 1;
+    const rows = await page(cursor, want);
+    pages += 1;
+    let reachedOffset = false;
+    for (const row of rows) {
+      if (wrapped && storageKeyHash(row.key) >= offset) { reachedOffset = true; break; }
+      if (records.length < maxRecords) records.push(row);
+      else { threshold = rankFrom(storageKeyHash(row.key), offset); break; }
+    }
+    if (threshold !== null) break;
+    if (reachedOffset) { complete = true; break; }
+    if (rows.length < want) {
+      if (!wrapped) { wrapped = true; cursor = prefixHex; continue; }
+      complete = true;
+      break;
+    }
+    cursor = rows.at(-1).key;
+  }
+  // A zero rank can only arise from a key hash equal to the offset; it would admit no estimate.
+  if (threshold === 0n) threshold = 1n;
+  return { records, pages, complete, threshold: complete ? null : threshold };
+}
+
+const AUX_CAP = 20_000;
+/** Maps that decide whether a past-deadline channel can be acted on, with their decoders. */
+const AUX_MAPS = {
+  disputes: d => ({ respondBy: big(d.respondBy),
+    // A posted midpoint pair awaits the challenger's side pick; otherwise the miner must answer.
+    awaiting: d.pendingLeft?.isSome || d.pendingRight?.isSome ? 'challenger' : 'miner' }),
+  toplocEscalations: e => ({ deadline: big(e.deadline) }),
+  settlementTariffPay: v => big(v),
+  forwardPositions: () => true,
+  challengeWindowExtensions: v => Number(v.toString()),
+};
+
+/** Enumerate the small per-channel maps a census needs. Each reports complete, truncated or unavailable. */
+export async function readCensusAuxiliary(at) {
+  const out = {};
+  for (const [name, decode] of Object.entries(AUX_MAPS)) {
+    const storage = at.query.computeChannel?.[name];
+    if (!storage?.entriesPaged) { out[name] = { status: 'unavailable', count: 0, entries: new Map() }; continue; }
+    const entries = new Map();
+    let startKey;
+    let status = 'complete';
+    for (;;) {
+      const size = Math.min(500, AUX_CAP + 1 - entries.size);
+      const rows = await storage.entriesPaged({ args: [], pageSize: size, startKey });
+      for (const [key, raw] of rows) {
+        if (entries.size >= AUX_CAP) { status = 'truncated'; break; }
+        const value = raw?.isSome ? raw.unwrap() : raw;
+        if (raw?.isNone) continue;
+        entries.set(key.args[0].toHex().toLowerCase(), decode(value));
+      }
+      if (status === 'truncated' || rows.length < size) break;
+      startKey = rows.at(-1)[0].toHex();
+    }
+    out[name] = { status, count: entries.size, entries };
+  }
+  return out;
+}
+
+/**
+ * Enumerate ComputeChannel.Channels at one finalized block from the block-derived offset,
+ * `pageSize` records per page, up to `maxRecords`. Each page costs two reads (keys, then values).
+ */
+export async function readChannelCensus(at, { maxRecords = 10_000, pageSize = 250, blockHash } = {}) {
   const storage = at.query.computeChannel?.channels;
   if (!storage?.entriesPaged) throw new TransportReadError('ComputeChannel storage is unavailable in this runtime.', 'STORAGE_UNAVAILABLE');
-  const records = [];
-  let startKey;
-  let pages = 0;
-  let complete = false;
-  while (records.length < maxRecords) {
-    const size = Math.min(pageSize, maxRecords - records.length);
-    const rows = await storage.entriesPaged({ args: [], pageSize: size, startKey });
-    pages += 1;
-    for (const [key, value] of rows) {
-      if (value.isSome) records.push(censusRow(key.args[0].toHex(), value.unwrap()));
+  const hasher = storage.creator?.meta?.type?.asMap?.hashers?.[0]?.toString?.() ?? null;
+  if (hasher !== 'Blake2_128Concat') {
+    throw new TransportReadError('ComputeChannel.Channels does not use the Blake2_128Concat key layout.', 'STORAGE_LAYOUT_UNSUPPORTED');
+  }
+  const offset = censusOffset(blockHash);
+  const page = async (startKey, size) => (await storage.entriesPaged({ args: [], pageSize: size, startKey }))
+    .map(([key, value]) => ({ key: key.toHex(), id: key.args[0].toHex(), value }));
+  const walk = await enumerateFromOffset({ page, prefixHex: storage.keyPrefix(), offset, maxRecords, pageSize });
+  const records = walk.records.filter(row => row.value.isSome).map(row => censusRow(row.id, row.value.unwrap()));
+  const auxiliary = await readCensusAuxiliary(at);
+  return { records, pages: walk.pages, complete: walk.complete, threshold: walk.threshold, offset, keyHasher: hasher, auxiliary };
+}
+
+const HISTORICAL_STATE = /state already discarded|state.*(?:pruned|not available|unavailable)|unknown block|header was not found|block.*not found/i;
+
+/**
+ * Resolve the block a census reads: the finalized head, or a pinned finalized block. A pinned block
+ * is accepted only when its hash comes from the canonical chain at or below the finalized head and its
+ * header carries the requested number; a supplied hash must match it.
+ */
+export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = null } = {}) {
+  if (atBlock === null && atHash === null) {
+    return { number: snap.finalizedNumber, hash: snap.finalizedHash, at: snap.at, specVersion: snap.specVersion,
+      basis: 'finalized_head', hashVerified: true };
+  }
+  const finalized = BigInt(snap.finalizedNumber);
+  let number = atBlock === null ? null : BigInt(atBlock);
+  let hash;
+  if (number !== null) {
+    if (number > finalized) throw new CensusBlockError('The requested block is beyond the finalized head.', 'BLOCK_NOT_FINALIZED');
+    hash = (await api.rpc.chain.getBlockHash(number)).toHex();
+    if (/^0x0+$/.test(hash)) throw new CensusBlockError('The RPC knows no block at that height.', 'BLOCK_UNKNOWN');
+    if (atHash !== null && hash.toLowerCase() !== atHash.toLowerCase()) {
+      throw new CensusBlockError('The supplied block hash is not the canonical hash at that height.', 'BLOCK_HASH_MISMATCH');
     }
-    if (rows.length < size) { complete = true; break; }
-    startKey = rows.at(-1)[0].toHex();
+  } else {
+    hash = atHash.toLowerCase();
   }
-  if (!complete) {
-    // One more single-record page tells "exactly at the cap" from "more records exist".
-    const next = await storage.entriesPaged({ args: [], pageSize: 1, startKey });
-    pages += 1;
-    complete = next.length === 0;
+  let header;
+  try {
+    header = await api.rpc.chain.getHeader(hash);
+  } catch {
+    throw new CensusBlockError('The RPC knows no block with that hash.', 'BLOCK_UNKNOWN');
   }
-  // Blake2_128Concat keys sort by a uniform hash of the channel ID, so the hash of the last key read
-  // is the share of the key space covered: an unbiased sampling fraction for a partial census.
-  let keySpaceCovered = complete ? 1 : null;
-  const hasher = storage.creator?.meta?.type?.asMap?.hashers?.[0]?.toString?.();
-  if (!complete && hasher === 'Blake2_128Concat' && startKey) {
-    const hash = startKey.slice(2 + 64, 2 + 64 + 32);
-    if (/^[0-9a-f]{32}$/i.test(hash)) keySpaceCovered = Number(BigInt('0x' + hash) * 1_000_000_000n / (1n << 128n)) / 1e9;
+  const headerNumber = big(header.number);
+  if (number !== null && headerNumber !== number) {
+    throw new CensusBlockError('The RPC returned a header for a different height.', 'BLOCK_IDENTITY_INCONSISTENT');
   }
-  return { records, pages, complete, keySpaceCovered, keyHasher: hasher ?? null };
+  if (number === null) {
+    number = headerNumber;
+    if (number > finalized) throw new CensusBlockError('The requested block is beyond the finalized head.', 'BLOCK_NOT_FINALIZED');
+    const canonical = (await api.rpc.chain.getBlockHash(number)).toHex();
+    if (canonical.toLowerCase() !== hash) throw new CensusBlockError('The block is not on the finalized chain.', 'BLOCK_NOT_CANONICAL');
+  }
+  let at;
+  try {
+    at = await api.at(hash);
+    await at.query.computeChannel?.channels?.keysPaged?.({ args: [], pageSize: 1 });
+  } catch (error) {
+    if (HISTORICAL_STATE.test(String(error?.message ?? ''))) {
+      throw new CensusBlockError('The RPC does not serve state at that block (pruned or unavailable).', 'HISTORICAL_STATE_UNAVAILABLE');
+    }
+    throw error;
+  }
+  return { number, hash, at, specVersion: at.runtimeVersion.specVersion.toNumber(), basis: 'pinned_block', hashVerified: true };
 }
 
 /** Read the voucher campaign lifecycle from Campaign.Campaign. RetainedMint.Cutoff is never cleared. */
@@ -382,7 +515,12 @@ export async function readBlockEvidence(api, finalizedNumber, height) {
 
 const unsignedArg = value => /^\d{1,39}$/.test(String(value ?? '')) ? BigInt(value) : null;
 
-/** Events that close a channel, with the argument positions this release decodes. */
+/**
+ * Events that close a channel, with the argument positions this release decodes. Positions and
+ * meanings were read from the ComputeChannel event metadata of runtime 1014047. An event is only used
+ * as a closing proof in a block where finalized storage first reports the record Closed.
+ * `refundArg: null` means the event carries no refund amount, so it stays unresolved.
+ */
 export const TERMINAL_EVENTS = {
   'computeChannel.Settled': { outcome: 'settled', paid: true, minerPaidArg: 1 },
   'computeChannel.TimedOutRefunded': { outcome: 'timeout_refund', refundArg: 1 },
@@ -390,6 +528,15 @@ export const TERMINAL_EVENTS = {
   'computeChannel.DegradedRefunded': { outcome: 'degraded_refund', refundArg: 2 },
   'computeChannel.ToplocEscalationTimedOut': { outcome: 'toploc_inconclusive_refund', refundArg: 2 },
   'computeChannel.ForwardSettled': { outcome: 'forward_settled', paid: true, minerPaidArg: 3, refundArg: 4 },
+  // (channel_id, miner, agent_refunded, slashed, window_value): no audit blob published; miner paid nothing.
+  'computeChannel.AuditDataForfeited': { outcome: 'audit_data_forfeited', refundArg: 2, slashedArg: 3 },
+  // (channel_id, miner_paid, agent_refunded, aggregate_gn): DA loss void; miner paid the co-signed prefix only.
+  'computeChannel.UnrecoverableTranscriptVoided': { outcome: 'transcript_voided', paidArg: 1, minerPaidArg: 1,
+    refundArg: 2, aggregateGnArg: 3 },
+  // (channel_id, miner, slashed): the agent is refunded, but the event does not state the amount.
+  'computeChannel.FraudUpheld': { outcome: 'fraud_upheld', refundArg: null, slashedArg: 2 },
+  // (channel_id, turn_index, miner, slashed, validators): TOPLOC tier-2 forgery path; amount not stated.
+  'computeChannel.ToplocFraudUpheld': { outcome: 'toploc_fraud_upheld', refundArg: null, slashedArg: 3 },
 };
 
 /** Extract the terminal event for a channel and any matching agent voucher issuance from block rows. */
@@ -404,7 +551,9 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
     if (terminal.length !== 1) continue;
     const spec = TERMINAL_EVENTS[terminal[0].name];
     const settled = terminal[0].name === 'computeChannel.Settled';
-    const paid = spec.paid === true;
+    const args = terminal[0].args ?? [];
+    // A void pays the miner only when the co-signed prefix is nonzero.
+    const paid = spec.paid === true || (spec.paidArg !== undefined && (unsignedArg(args[spec.paidArg]) ?? 0n) > 0n);
     const direct = row.pallet === 'computeChannel';
     const normalized = account => {
       try { return u8aToHex(decodeAddress(account)); } catch { return null; }
@@ -416,7 +565,6 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
           (!wallet || normalized(e.args?.[1]) === wallet))
       : [];
     const mint = issuance.length === 1 && wallet ? unsignedArg(issuance[0].args[2]) : null;
-    const args = terminal[0].args ?? [];
     return {
       outcome: spec.outcome,
       paid,
@@ -427,9 +575,11 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
         : issuance.length === 1 ? (wallet ? 'supplied_recipient_matched' : 'same_extrinsic_candidate') : 'unresolved',
       minerPaid: spec.minerPaidArg !== undefined ? unsignedArg(args[spec.minerPaidArg]) : null,
       burned: settled ? unsignedArg(args[2]) : null,
-      aggregateGn: settled ? unsignedArg(args[3]) : null,
+      aggregateGn: settled ? unsignedArg(args[3]) : spec.aggregateGnArg !== undefined ? unsignedArg(args[spec.aggregateGnArg]) : null,
       cooperative: settled && args[4] !== undefined ? args[4] === 'true' : null,
-      refunded: spec.refundArg !== undefined ? unsignedArg(args[spec.refundArg]) : paid ? 0n : null,
+      refunded: spec.refundArg === null ? null : spec.refundArg !== undefined ? unsignedArg(args[spec.refundArg])
+        : paid ? 0n : null,
+      slashed: spec.slashedArg !== undefined ? unsignedArg(args[spec.slashedArg]) : null,
       tx: row.tx,
       viaHook: row.phase === 'hook',
       block: BigInt(row.height),
@@ -534,9 +684,21 @@ export function createLiveProvider({
       const snap = await this.getDeepSnapshot();
       return readChannelState(snap.at, channelId);
     },
-    async getChannelCensus(options) {
+    async getChannelCensus({ maxRecords, atBlock = null, atHash = null } = {}) {
       const snap = await this.getDeepSnapshot();
-      return { ...await readChannelCensus(snap.at, options), at: { number: snap.finalizedNumber, hash: snap.finalizedHash } };
+      const { api } = await ensureApi();
+      const block = await resolveCensusBlock(api, snap, { atBlock, atHash });
+      let census;
+      try {
+        census = await readChannelCensus(block.at, { maxRecords, blockHash: block.hash });
+      } catch (error) {
+        if (HISTORICAL_STATE.test(String(error?.message ?? ''))) {
+          throw new CensusBlockError('The RPC does not serve state at that block (pruned or unavailable).', 'HISTORICAL_STATE_UNAVAILABLE');
+        }
+        throw error;
+      }
+      return { ...census, at: { number: BigInt(block.number), hash: block.hash, specVersion: block.specVersion,
+        basis: block.basis, hashVerified: block.hashVerified, finalizedHead: BigInt(snap.finalizedNumber) } };
     },
     async getCampaignState() {
       const snap = await this.getDeepSnapshot();
@@ -741,18 +903,59 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         pricePerGn: ch.pricePerGn !== undefined && ch.pricePerGn !== null ? parseBigIntField(ch.pricePerGn) : null,
       };
     },
-    async getChannelCensus({ maxRecords = 10_000 } = {}) {
+    async getChannelCensus({ maxRecords = 10_000, atBlock = null, atHash = null } = {}) {
       if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
-      const ids = Object.keys(fixture.channels ?? {}).sort();
+      const snap = await this.getSnapshot();
+      const finalized = BigInt(snap.finalizedNumber);
+      // Fixture blocks: `census.blockHashes` maps heights to hashes; `census.prunedBelow` simulates pruning.
+      const census = fixture.census ?? {};
+      const hashes = { ...(census.blockHashes ?? {}), [finalized.toString()]: snap.finalizedHash };
+      let number = atBlock === null ? null : BigInt(atBlock);
+      if (number === null && atHash !== null) {
+        const found = Object.entries(hashes).find(([, hash]) => hash?.toLowerCase() === atHash.toLowerCase());
+        if (!found) throw new CensusBlockError('The RPC knows no block with that hash.', 'BLOCK_UNKNOWN');
+        number = BigInt(found[0]);
+      }
+      number ??= finalized;
+      if (number > finalized) throw new CensusBlockError('The requested block is beyond the finalized head.', 'BLOCK_NOT_FINALIZED');
+      const hash = hashes[number.toString()];
+      if (!hash) throw new CensusBlockError('The RPC knows no block at that height.', 'BLOCK_UNKNOWN');
+      if (atHash !== null && hash.toLowerCase() !== atHash.toLowerCase()) {
+        throw new CensusBlockError('The supplied block hash is not the canonical hash at that height.', 'BLOCK_HASH_MISMATCH');
+      }
+      if (census.prunedBelow !== undefined && number < BigInt(census.prunedBelow)) {
+        throw new CensusBlockError('The RPC does not serve state at that block (pruned or unavailable).', 'HISTORICAL_STATE_UNAVAILABLE');
+      }
+      const prefix = '0x' + '0c'.repeat(32);
+      const keys = Object.keys(fixture.channels ?? {}).map(id => ({ id,
+        key: prefix + u8aToHex(blake2AsU8a(hexToU8a(id), 128)).slice(2) + id.slice(2).toLowerCase() }))
+        .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      const page = async (startKey, size) => keys.filter(row => row.key > startKey).slice(0, size);
+      const walk = await enumerateFromOffset({ page, prefixHex: prefix, offset: censusOffset(hash), maxRecords });
       const records = [];
-      for (const id of ids.slice(0, maxRecords)) {
+      for (const { id } of walk.records) {
         const row = await this.getChannelState(id);
         if (row.state !== 'Absent') records.push(row);
       }
-      const snap = await this.getSnapshot();
-      return { records, pages: Math.max(1, Math.ceil(Math.min(ids.length, maxRecords) / 250)),
-        complete: ids.length <= maxRecords, at: { number: snap.finalizedNumber, hash: snap.finalizedHash ?? null } };
+      const aux = census.auxiliary ?? {};
+      const decode = {
+        disputes: v => ({ respondBy: BigInt(v.respondBy), awaiting: v.awaiting === 'challenger' ? 'challenger' : 'miner' }),
+        toplocEscalations: v => ({ deadline: BigInt(v.deadline) }),
+        settlementTariffPay: v => BigInt(v),
+        forwardPositions: () => true,
+        challengeWindowExtensions: v => Number(v),
+      };
+      const auxiliary = Object.fromEntries(Object.entries(decode).map(([name, fn]) => {
+        if ((census.unavailableMaps ?? []).includes(name)) return [name, { status: 'unavailable', count: 0, entries: new Map() }];
+        const entries = new Map(Object.entries(aux[name] ?? {}).map(([id, value]) => [id.toLowerCase(), fn(value)]));
+        return [name, { status: 'complete', count: entries.size, entries }];
+      }));
+      return { records, pages: walk.pages, complete: walk.complete, threshold: walk.threshold, offset: censusOffset(hash),
+        keyHasher: 'Blake2_128Concat', auxiliary,
+        at: { number, hash, specVersion: snap.specVersion, basis: atBlock === null && atHash === null ? 'finalized_head' : 'pinned_block',
+          hashVerified: true, finalizedHead: finalized } };
     },
+
     async getCampaignState() {
       if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
       if (!chain.campaign) return { status: 'unavailable', basis: 'fixture_absent' };

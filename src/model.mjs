@@ -15,11 +15,17 @@ export const CONFIDENCES = ['confirmed', 'likely', 'unknown'];
 
 const SEVERITY_RANK = { fail: 3, warn: 2, info: 1, ok: 0 };
 
+/**
+ * Origins are never inferred from a code prefix as `upstream`: a finding is attributed upstream only
+ * where its check passes `origin: 'upstream'` on verified upstream evidence (a service self-report or
+ * a finalized chain observation). Everything unspecified stays `unknown`.
+ */
+export const ORIGINS = ['configuration', 'compatibility', 'upstream', 'local_implementation', 'unknown'];
+
 function defaultOrigin(code, severity) {
   if (['ok', 'info'].includes(severity)) return null;
-  if (/^(GENESIS_MISMATCH|FAUCET_PIN_MISMATCH|OFFERS_EXCEED_BUDGET|EMPTY_ERROR_INPUT|MODEL_FILTER_NO_MATCH)/.test(code)) return 'configuration';
+  if (/^(GENESIS_MISMATCH|FAUCET_PIN_MISMATCH|OFFERS_EXCEED_BUDGET|EMPTY_ERROR_INPUT|MODEL_FILTER_NO_MATCH)$/.test(code)) return 'configuration';
   if (/^(RUNTIME_|SDK_|LOCAL_PACKAGE_)/.test(code)) return 'compatibility';
-  if (/^(RPC_|FAUCET_|GATEWAY_|FEE_|FINALITY_|HEAD_TIMESTAMP_|OFFER_FEEDS_|MINER_)/.test(code)) return 'upstream';
   return 'unknown';
 }
 
@@ -32,7 +38,10 @@ export function transportFailure(error, { userSupplied = false } = {}) {
   const code = error?.code ?? null;
   if (code === 'UNSAFE_URL') return { code, origin: 'configuration', confidence: 'confirmed' };
   if (code === 'DNS_FAILED' && userSupplied) return { code, origin: 'configuration', confidence: 'likely' };
-  if (code === 'RPC_METHOD_REFUSED' || code === 'RPC_LIMIT') return { code, origin: 'local_implementation', confidence: 'confirmed' };
+  // Local limits and policies: the client refused or capped the read itself.
+  if (['RPC_METHOD_REFUSED', 'RPC_LIMIT', 'RESPONSE_TOO_LARGE', 'REDIRECT'].includes(code)) {
+    return { code, origin: 'local_implementation', confidence: 'confirmed' };
+  }
   if (code === 'RPC_READ_REJECTED') return { code, origin: 'upstream', confidence: 'likely' };
   return { code, origin: 'unknown', confidence: 'likely' };
 }
@@ -54,6 +63,9 @@ export function finding({
   }
   if (!CONFIDENCES.includes(confidence)) {
     throw new Error(`Invalid finding confidence: ${confidence}`);
+  }
+  if (origin !== null && !ORIGINS.includes(origin)) {
+    throw new Error(`Invalid finding origin: ${origin}`);
   }
   return {
     code,
@@ -122,7 +134,8 @@ export function buildReport({
     findings: sortedFindings,
     recommendations,
     data,
-    errors: errors.map(error => ({ origin: 'upstream', ...error })),
+    // An error without an explicit origin is unattributed, never assumed upstream.
+    errors: errors.map(error => ({ ...error, origin: ORIGINS.includes(error.origin) ? error.origin : 'unknown' })),
   };
 }
 
@@ -146,7 +159,7 @@ export const SCHEMA_DOC = {
   verdicts: ['ok', 'warn', 'blocked', 'error'],
   severities: SEVERITIES,
   confidences: CONFIDENCES,
-  origins: ['configuration', 'compatibility', 'upstream', 'local_implementation', 'unknown', null],
+  origins: [...ORIGINS, null],
   commands: ['check', 'network', 'faucet', 'offers', 'preflight', 'estimate', 'escrow', 'wallet', 'channel', 'runtime', 'diagnose', 'receipt', 'readiness', 'checkpoint', 'schema'],
   outputModes: ['human', 'json', 'agent'],
   guarantees: {

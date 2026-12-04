@@ -1,6 +1,6 @@
 {
   "name": "flop-inspect",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "Independent, read-only diagnostics and on-chain forensics for the FLOP Network",
   "license": "MIT",
@@ -26,9 +26,10 @@
   "dependencies": {
     "@flop-labs/sdk": "0.15.0",
     "@polkadot/api": "17.0.1",
-    "ws": "8.23.1",
+    "@polkadot/types": "17.0.1",
     "@polkadot/util": "14.0.3",
-    "@polkadot/util-crypto": "14.0.3"
+    "@polkadot/util-crypto": "14.0.3",
+    "ws": "8.23.1"
   },
   "files": [
     "bin",
