@@ -1,12 +1,12 @@
 {
-  "name": "flop-doctor",
-  "version": "0.2.0",
+  "name": "flop-inspect",
+  "version": "0.3.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
-      "name": "flop-doctor",
-      "version": "0.2.0",
+      "name": "flop-inspect",
+      "version": "0.3.0",
       "license": "MIT",
       "dependencies": {
         "@flop-labs/sdk": "0.15.0",
@@ -16,6 +16,7 @@
         "ws": "8.23.1"
       },
       "bin": {
+        "flop-inspect": "bin/flop-inspect.mjs",
         "flop-doctor": "bin/flop-doctor.mjs"
       },
       "engines": {

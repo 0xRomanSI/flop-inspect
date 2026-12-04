@@ -1,20 +1,21 @@
 {
-  "name": "flop-doctor",
-  "version": "0.2.0",
+  "name": "flop-inspect",
+  "version": "0.3.0",
   "type": "module",
-  "description": "Keyless, read-only operational diagnostics CLI for the FLOP Network ecosystem (humans and AI agents)",
+  "description": "Independent, read-only diagnostics and on-chain forensics for the FLOP Network",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/0xRomanSI/flop-doctor.git"
+    "url": "git+https://github.com/0xRomanSI/flop-inspect.git"
   },
   "bugs": {
-    "url": "https://github.com/0xRomanSI/flop-doctor/issues"
+    "url": "https://github.com/0xRomanSI/flop-inspect/issues"
   },
   "engines": {
     "node": ">=22"
   },
   "bin": {
+    "flop-inspect": "./bin/flop-inspect.mjs",
     "flop-doctor": "./bin/flop-doctor.mjs"
   },
   "scripts": {
@@ -40,5 +41,6 @@
     "SECURITY.md",
     "docs",
     "npm-shrinkwrap.json"
-  ]
+  ],
+  "homepage": "https://github.com/0xRomanSI/flop-inspect"
 }

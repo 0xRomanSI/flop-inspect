@@ -1,10 +1,10 @@
-// CLI parser, command dispatcher, and safe orchestration for flop-doctor.
+// CLI parser, command dispatcher, and safe orchestration for flop-inspect.
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { getProfile } from './profiles.mjs';
 import { canonicalJson, toPlanck } from './format.mjs';
-import { buildReport, exitCodeForReport, SCHEMA_DOC } from './model.mjs';
+import { buildReport, exitCodeForReport, SCHEMA_DOC, SCHEMA_VERSION, LEGACY_SCHEMA_VERSION } from './model.mjs';
 import { UnsafeUrlError, parseExternalUrl } from './net.mjs';
 import { readBoundedDescriptor, readBoundedFile } from './input.mjs';
 import {
@@ -22,23 +22,30 @@ import { checkChannel } from './checks/channel.mjs';
 import { checkWallet } from './checks/wallet.mjs';
 import { diagnoseErrorInput } from './checks/diagnose.mjs';
 import { renderHumanReport } from './render.mjs';
+import { redactReport } from './redact.mjs';
+import { assessPreflight } from './checks/preflight.mjs';
+import { verifyCheckpointEvidence, verifyReceiptEvidence, verifyReadinessEvidence } from './checks/evidence.mjs';
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
-export const HELP_TEXT = `flop-doctor v${PKG.version} — Keyless, read-only operational diagnostics for FLOP Network
+export const HELP_TEXT = `flop-inspect v${PKG.version} — Inspect. Diagnose. Verify.
 
 Usage:
-  flop-doctor <command> [options]
+  flop-inspect <command> [options]
 
 Commands:
   check       Run combined network, runtime, faucet, offers, and optional wallet/channel checks
   network     Check pinned genesis, finality lag, fee multiplier congestion, cutoff, and gateway
   faucet      Check faucet readiness (distinguishes sponsor exhaustion from agent lane)
-  offers      Discover active offers, verify signed terms and estimate escrow
+  offers      Compare gateway catalog, sampled offers and verified chain checks
+  preflight   Estimate paid session opening affordability with public wallet and fee evidence
   wallet      Inspect finalized balance, nonce, voucher holdings and available channel hints
   channel     Inspect ComputeChannel state, timeout/finalize eligibility, and settlement proof
   runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
   diagnose    Classify FLOP error messages, HTTP 402/503 payloads, or AggregateError JSON offline
+  receipt     Verify an offline cooperative receipt signature with a supplied agent public key
+  readiness   Verify a saved miner readiness challenge proof offline
+  checkpoint  Verify an offline committee checkpoint with an independently trusted set
   schema      Print machine-readable JSON schema, exit codes, and output contract
 
 Global options:
@@ -46,16 +53,19 @@ Global options:
   --output <human|json|agent>  Output format ('agent' = compact single-line deterministic JSON)
   --json                       Shorthand for --output json
   --strict                     Exit 1 on warnings as well as failures
+  --redact                     Project the report to shareable codes and selected health metrics
+  --light                      Use metadata-free RPC and public services in network
   --timeout <ms>               Network read timeout in ms (1000..60000, default: 20000)
   --fixture <path>             Run offline against a JSON fixture file
   --rpc <wss-url>              Override WSS RPC endpoint (must be public wss://)
+  --compare-rpc <wss-url>      Compare up to two public peers in network or check
   --no-color                   Disable ANSI color in human output
   -h, --help                   Show help
   -v, --version                Show version
 
 Command-specific options:
-  --address <ss58>             Public wallet address (for check, faucet, wallet, channel)
-  --budget <flop>              Session budget in FLOP (for check, offers)
+  --address <ss58>             Public wallet address (required by preflight)
+  --budget <flop>              Session budget in FLOP (required by preflight)
   --model <slug|hash>          Filter by gateway model slug substring or exact model hash
   --prompt-bytes <n>           Estimated prompt size in bytes (default: 1024)
   --max-tokens <n>             Estimated output tokens (default: 640)
@@ -67,6 +77,8 @@ Command-specific options:
   --at-block <height>          Verify a terminal channel event at this finalized height
   --error <text>               Redacted error string or JSON to classify in 'diagnose'
   --stdin                      Read error text or JSON from stdin in 'diagnose'
+  --evidence <path>            Bounded public receipt or checkpoint JSON file
+  --trust <path>               Independently trusted public committee JSON for 'checkpoint'
 
 Exit codes:
   0  ok (or warn when --strict is omitted)
@@ -77,12 +89,12 @@ Exit codes:
 const VALUE_FLAGS = new Set([
   'network', 'output', 'timeout', 'fixture', 'rpc',
   'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
-  'channel', 'sdk-version', 'check-dir', 'error', 'at-block',
+  'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'evidence', 'trust', 'compare-rpc',
 ]);
 
 export function parseArgs(argv) {
   const positionals = [];
-  const flags = { indexers: [] };
+  const flags = { indexers: [], peers: [] };
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -94,6 +106,10 @@ export function parseArgs(argv) {
       flags.output = 'json';
     } else if (token === '--strict') {
       flags.strict = true;
+    } else if (token === '--redact') {
+      flags.redact = true;
+    } else if (token === '--light') {
+      flags.light = true;
     } else if (token === '--no-color') {
       flags.noColor = true;
     } else if (token === '--probe-miners') {
@@ -112,6 +128,8 @@ export function parseArgs(argv) {
       }
       if (name === 'indexer') {
         flags.indexers.push(value);
+      } else if (name === 'compare-rpc') {
+        flags.peers.push(value);
       } else {
         flags[name] = value;
       }
@@ -145,7 +163,7 @@ function mergeCheckOutputs(results) {
   return { findings, data, errors };
 }
 
-export async function runCli(argv, { stdout = process.stdout, stderr = process.stderr, stdinText = null } = {}) {
+export async function runCli(argv, { stdout = process.stdout, stderr = process.stderr, stdinText = null, legacySchema = false } = {}) {
   let parsed;
   try {
     parsed = parseArgs(argv);
@@ -170,16 +188,17 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     return 2;
   }
 
+  const schema = legacySchema ? LEGACY_SCHEMA_VERSION : SCHEMA_VERSION;
+  const reportFormat = { noColor: flags.noColor, redact: flags.redact, stdout };
   if (command === 'schema') {
-    if (outputMode === 'human') {
-      stdout.write(`${canonicalJson(SCHEMA_DOC, true)}\n`);
-    } else {
-      stdout.write(`${canonicalJson(SCHEMA_DOC, outputMode === 'json')}\n`);
-    }
+    const schemaDoc = { ...SCHEMA_DOC, schema,
+      jsonSchema: { ...SCHEMA_DOC.jsonSchema, properties: { ...SCHEMA_DOC.jsonSchema.properties, schema: { const: schema } } } };
+    stdout.write(`${canonicalJson(schemaDoc, outputMode !== 'agent')}\n`);
     return 0;
   }
 
-  const validCommands = new Set(['check', 'network', 'faucet', 'offers', 'wallet', 'channel', 'runtime', 'diagnose']);
+  const validCommands = new Set(SCHEMA_DOC.commands);
+  const evidenceCommands = ['receipt', 'checkpoint', 'readiness'];
   if (!validCommands.has(command)) {
     stderr.write('Unknown command. Run --help for usage.\n');
     return 2;
@@ -205,13 +224,20 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (command !== 'diagnose' && positionals.length > (['wallet', 'channel'].includes(command) ? 1 : 0)) {
       throw new ValidationError('Unexpected positional argument');
     }
+    if (flags.light && command !== 'network') throw new ValidationError('--light is available for network');
+    if (command === 'preflight' && (!address || flags.budget === undefined)) {
+      throw new ValidationError('Preflight requires --address and --budget');
+    }
+    if (evidenceCommands.includes(command) && (!flags.evidence || (command === 'checkpoint' && !flags.trust))) {
+      throw new ValidationError('Provide --evidence, and --trust for checkpoint');
+    }
     if (command === 'wallet') {
       address = positionals[0] ?? address;
-      if (!address) throw new ValidationError('Usage: flop-doctor wallet <ss58-address>');
+      if (!address) throw new ValidationError('Usage: flop-inspect wallet <ss58-address>');
     }
     if (command === 'channel') {
       channelId = positionals[0] ?? channelId;
-      if (!channelId) throw new ValidationError('Usage: flop-doctor channel <0x-channel-id>');
+      if (!channelId) throw new ValidationError('Usage: flop-inspect channel <0x-channel-id>');
     }
     if (flags['at-block'] !== undefined) {
       if (!['channel', 'check'].includes(command) || !channelId || !/^\d{1,10}$/.test(flags['at-block'])) {
@@ -234,10 +260,16 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     if (flags.budget !== undefined) {
       toPlanck(flags.budget);
     }
-    if (flags.rpc) {
-      const rpc = parseExternalUrl(flags.rpc, { protocols: ['wss:'] });
-      if (rpc.search) throw new ValidationError('--rpc requires a public URL without query parameters');
+    if (flags.peers.length > 2 || (flags.peers.length && !['network', 'check'].includes(command))) {
+      throw new ValidationError('Select up to two --compare-rpc endpoints for network or check');
     }
+    const primary = flags.rpc ? parseExternalUrl(flags.rpc, { protocols: ['wss:'] }) : new URL(profile.rpcWss);
+    const peers = flags.peers.map(peer => parseExternalUrl(peer, { protocols: ['wss:'] }));
+    if ([primary, ...peers].some(url => url.search)) throw new ValidationError('RPC URLs cannot contain query parameters');
+    if (new Set([primary, ...peers].map(url => url.origin)).size !== peers.length + 1) {
+      throw new ValidationError('RPC comparison requires distinct endpoint origins');
+    }
+    flags.peers = peers.map(url => url.href);
     for (const idx of flags.indexers) {
       const feed = parseExternalUrl(idx);
       if (feed.pathname !== '/' || feed.search) throw new ValidationError('--indexer requires a public HTTPS origin');
@@ -251,7 +283,24 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     return 2;
   }
 
-  // Offline diagnose does not need RPC or fixture provider
+  if (evidenceCommands.includes(command)) {
+    let artifact, anchor;
+    try {
+      artifact = JSON.parse(readBoundedFile(resolve(flags.evidence), 256 * 1024));
+      if (command === 'checkpoint') anchor = JSON.parse(readBoundedFile(resolve(flags.trust), 128 * 1024));
+    } catch {
+      stderr.write('Invalid or unreadable public evidence JSON.\n');
+      return 2;
+    }
+    const verification = { receipt: () => verifyReceiptEvidence(artifact),
+      readiness: () => verifyReadinessEvidence(artifact, profile),
+      checkpoint: () => verifyCheckpointEvidence(artifact, anchor, profile) };
+    const result = await verification[command]();
+    const report = buildReport({ command, schema, network: profile.network, sourceMode: 'offline', ...result });
+    emitReport(report, outputMode, reportFormat);
+    return exitCodeForReport(report, { strict: flags.strict });
+  }
+
   if (command === 'diagnose') {
     let rawInput = flags.error ?? (positionals.length ? positionals.join(' ') : '');
     try {
@@ -263,12 +312,12 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     }
     const result = diagnoseErrorInput(rawInput);
     const report = buildReport({
-      command: 'diagnose',
+      command: 'diagnose', schema,
       network: profile.network,
       sourceMode: 'offline',
       ...result,
     });
-    emitReport(report, outputMode, { noColor: flags.noColor, stdout });
+    emitReport(report, outputMode, reportFormat);
     return exitCodeForReport(report, { strict: Boolean(flags.strict) });
   }
 
@@ -302,68 +351,44 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
 
   let report;
   try {
+    const networkCheck = (options = {}) => checkNetwork({ provider, profile, now: fixtureNow, peers: flags.peers,
+      ...(flags.indexers.length ? { indexers: flags.indexers } : {}), ...options });
+    const offerCheck = (options = {}) => checkOffers({
+      provider, profile, indexers: flags.indexers.length ? flags.indexers : null,
+      budgetFlop: flags.budget ?? null, modelFilter: flags.model ?? null, promptBytes, maxTokens,
+      probeMiners: Boolean(flags.probeMiners), ...options,
+    });
+    const runtimeCheck = () => checkRuntime({ provider, profile,
+      sdkVersion: flags['sdk-version'] ?? null, checkDir: flags['check-dir'] ?? null });
+    const faucetCheck = () => checkFaucet({ provider, profile, address, now: fixtureNow });
+    const walletCheck = () => checkWallet({ provider, profile, address });
+    const channelCheck = () => checkChannel({ provider, profile, channelId, address, atBlock });
     let result;
-    if (command === 'network') {
-      result = await checkNetwork({ provider, profile, now: fixtureNow });
-    } else if (command === 'runtime') {
-      result = await checkRuntime({
-        provider,
-        profile,
-        sdkVersion: flags['sdk-version'] ?? null,
-        checkDir: flags['check-dir'] ?? null,
-      });
-    } else if (command === 'faucet') {
-      result = await checkFaucet({ provider, profile, address, now: fixtureNow });
-    } else if (command === 'offers') {
-      result = await checkOffers({
-        provider,
-        profile,
-        indexers: flags.indexers.length ? flags.indexers : null,
-        budgetFlop: flags.budget ?? null,
-        modelFilter: flags.model ?? null,
-        promptBytes,
-        maxTokens,
-        probeMiners: Boolean(flags.probeMiners),
-      });
-    } else if (command === 'wallet') {
-      result = await checkWallet({ provider, profile, address });
-    } else if (command === 'channel') {
-      result = await checkChannel({ provider, profile, channelId, address, atBlock });
-    } else if (command === 'check') {
-      const [netRes, faucetRes] = await Promise.all([
-        checkNetwork({ provider, profile, now: fixtureNow }),
-        checkFaucet({ provider, profile, address, now: fixtureNow }),
+    if (command === 'preflight') {
+      const [network, offers] = await Promise.all([
+        networkCheck({ light: true, includeServices: false }), offerCheck({ quoteOpen: true }),
       ]);
-      if (netRes.errors.some(e => e.fatal) || netRes.snapshot?.genesisMismatch) {
-        result = mergeCheckOutputs([netRes, faucetRes]);
-      } else {
-        const subTasks = [
-          checkRuntime({
-            provider,
-            profile,
-            sdkVersion: flags['sdk-version'] ?? null,
-            checkDir: flags['check-dir'] ?? null,
-          }),
-          checkOffers({
-            provider,
-            profile,
-            indexers: flags.indexers.length ? flags.indexers : null,
-            budgetFlop: flags.budget ?? null,
-            modelFilter: flags.model ?? null,
-            promptBytes,
-            maxTokens,
-            probeMiners: Boolean(flags.probeMiners),
-          }),
-        ];
-        if (address) subTasks.push(checkWallet({ provider, profile, address }));
-        if (channelId) subTasks.push(checkChannel({ provider, profile, channelId, address, atBlock }));
-        const parts = await Promise.all(subTasks);
-        result = mergeCheckOutputs([netRes, faucetRes, ...parts]);
-      }
+      const preflight = await assessPreflight({ provider, address, offers: offers.data.offers,
+        budgetFlop: flags.budget, networkFindings: network.findings });
+      result = mergeCheckOutputs([network, offers, preflight]);
+    } else if (command === 'check') {
+      const checks = [['network', () => networkCheck()], ['faucet', faucetCheck],
+        ['runtime', runtimeCheck], ['offers', offerCheck]];
+      if (address) checks.push(['wallet', walletCheck]);
+      if (channelId) checks.push(['channel', channelCheck]);
+      const results = await Promise.allSettled(checks.map(([, run]) => run()));
+      result = mergeCheckOutputs(results.map((item, index) => item.status === 'fulfilled' ? item.value : {
+        errors: [{ source: checks[index][0], fatal: true, message: 'This diagnostic could not interpret a result.',
+          origin: flags.fixture ? 'configuration' : 'local_implementation' }],
+      }));
+    } else {
+      const actions = { network: () => networkCheck({ light: flags.light }),
+        runtime: runtimeCheck, faucet: faucetCheck, offers: offerCheck, wallet: walletCheck, channel: channelCheck };
+      result = await actions[command]();
     }
 
     report = buildReport({
-      command,
+      command, schema,
       network: profile.network,
       sourceMode: provider.sourceMode,
       checkedAt: fixtureCheckedAt ?? new Date().toISOString(),
@@ -371,20 +396,21 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     });
   } catch {
     report = buildReport({
-      command, network: profile.network, sourceMode: provider.sourceMode, checkedAt: fixtureCheckedAt,
-      errors: [{ source: flags.fixture ? 'fixture' : 'doctor', fatal: true,
+      command, schema, network: profile.network, sourceMode: provider.sourceMode, checkedAt: fixtureCheckedAt,
+      errors: [{ source: flags.fixture ? 'fixture' : 'inspect', fatal: true,
         origin: flags.fixture ? 'configuration' : 'local_implementation',
-        message: flags.fixture ? 'Fixture fields could not be interpreted.' : 'Doctor could not interpret a diagnostic result. Report the command and release version.' }],
+        message: flags.fixture ? 'Fixture fields could not be interpreted.' : 'Inspect could not interpret a diagnostic result. Report the command and release version.' }],
     });
   } finally {
     await provider.close();
   }
 
-  emitReport(report, outputMode, { noColor: flags.noColor, stdout });
+  emitReport(report, outputMode, reportFormat);
   return exitCodeForReport(report, { strict: Boolean(flags.strict) });
 }
 
-function emitReport(report, outputMode, { noColor, stdout }) {
+function emitReport(report, outputMode, { noColor, redact, stdout }) {
+  if (redact) report = redactReport(report);
   if (outputMode === 'agent') {
     stdout.write(`${canonicalJson(report, false)}\n`);
   } else if (outputMode === 'json') {

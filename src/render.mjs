@@ -34,28 +34,31 @@ function verdictBadge(verdict, colorize) {
 export function renderHumanReport(report, { color = true } = {}) {
   const lines = [];
   lines.push(
-    `flop-doctor (${report.command} | ${report.network} | ${report.sourceMode}) -> ${verdictBadge(report.verdict, color)}`
+    `flop-inspect (${report.command} | ${report.network} | ${report.sourceMode}) -> ${verdictBadge(report.verdict, color)}`
   );
-  lines.push(`Checked: ${report.checkedAt}  |  Read-only: yes  |  Keyless: yes`);
+  lines.push(`Checked: ${report.checkedAt ?? 'redacted'}  |  Read-only: yes  |  Keyless: yes`);
+
+  lines.push(`Fingerprint: ${report.fingerprint}`);
+  if (report.redacted) lines.push('Shareable report with identifying details omitted.');
 
   const summaryBits = [];
   const d = report.data ?? {};
-  if (d.chain) {
+  if (d.chain && !report.redacted) {
     summaryBits.push(`Block: #${d.chain.finalizedNumber} (lag ${d.chain.finalityLagBlocks})`);
     summaryBits.push(`Runtime: ${d.chain.specName}/${d.chain.specVersion}`);
   }
   if (d.feeMultiplier) {
     summaryBits.push(`Fees: ${d.feeMultiplier.median}x (${d.feeMultiplier.min}x-${d.feeMultiplier.max}x)`);
   }
-  if (d.feeQuote) summaryBits.push(`Illustrative ${d.feeQuote.call} fee: ${d.feeQuote.flop} FLOP`);
-  if (d.faucet) {
+  if (d.feeQuote && !report.redacted) summaryBits.push(`Illustrative ${d.feeQuote.call} fee: ${d.feeQuote.flop} FLOP`);
+  if (d.faucet && !report.redacted) {
     summaryBits.push(`Faucet: status=${d.faucet.status}, agentReady=${d.faucet.agentLaneReady}`);
   }
   if (d.wallet) {
     summaryBits.push(`Wallet: ${d.wallet.spendableFlop} FLOP, nonce ${d.wallet.nonce}, vouchers ${d.wallet.agentVoucherFlop ?? 'unavailable'}`);
   }
   if (d.offersSummary) {
-    summaryBits.push(`Offers: ${d.offersSummary.totalOffers} active examined`);
+    summaryBits.push(`Offers: ${d.offersSummary.totalOffers} sampled, ${d.offersSummary.signaturesVerified ?? 0} signatures verified`);
   }
   if (d.channel) {
     summaryBits.push(`Channel: ${d.channel.onChainState}${d.channel.escrowFlop ? ` (${d.channel.escrowFlop} FLOP)` : ''}`);
@@ -70,7 +73,7 @@ export function renderHumanReport(report, { color = true } = {}) {
     lines.push('Findings:');
     for (const item of report.findings) {
       lines.push(`  ${badge(item.severity, color)} (${item.confidence}) ${item.code}: ${item.title}`);
-      lines.push(`         ${item.summary}`);
+      if (item.summary) lines.push(`         ${item.summary}`);
     }
   }
 

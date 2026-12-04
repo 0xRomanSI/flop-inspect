@@ -6,7 +6,7 @@ import { getProfile } from '../src/profiles.mjs';
 
 const network = process.argv[2] ?? 'testnet';
 const profile = getProfile(network);
-const entry = fileURLToPath(new URL('../bin/flop-doctor.mjs', import.meta.url));
+const entry = fileURLToPath(new URL('../bin/flop-inspect.mjs', import.meta.url));
 const address = encodeAddress(new Uint8Array(32), profile.ss58Format);
 const id = '0x' + '00'.repeat(32);
 const run = spawnSync(process.execPath, [entry, 'check', '--network', network, '--address', address,
@@ -15,7 +15,7 @@ assert.ifError(run.error);
 assert.ok(run.stdout, 'CLI did not return a report');
 const report = JSON.parse(run.stdout);
 assert.ok([0, 1].includes(run.status), JSON.stringify(report.errors));
-assert.equal(report.schema, 'flop-doctor/v1');
+assert.equal(report.schema, 'flop-inspect/v1');
 assert.equal(report.sourceMode, 'live');
 assert.equal(report.readOnly, true);
 assert.equal(report.keyless, true);

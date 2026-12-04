@@ -70,6 +70,8 @@ export async function checkChannel({
     finalizedBlock: snapshot.finalizedNumber.toString(),
     voucherCutoffBlock: snapshot.voucherCutoffBlock !== null ? snapshot.voucherCutoffBlock.toString() : null,
     onChainState: ch.state,
+    evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
+    authenticatedFinality: false,
     agent: ch.agent ?? null,
     miner: ch.miner ?? null,
     escrowFlop: ch.escrow !== undefined ? formatFlop(ch.escrow, 6) : null,
@@ -114,7 +116,7 @@ export async function checkChannel({
         ],
       }));
     }
-    return { findings, data, errors };
+    if (atBlock === null) return { findings, data, errors };
   }
 
   if (ch.state === 'Settling') {
@@ -143,7 +145,7 @@ export async function checkChannel({
         recommendations: ['Recheck finalized state after the challenge window.'],
       }));
     }
-    return { findings, data, errors };
+    if (atBlock === null) return { findings, data, errors };
   }
 
   // A user-supplied block takes precedence over an explorer hint.
@@ -162,8 +164,20 @@ export async function checkChannel({
   }
 
   if (proof) {
+    if (['Open', 'Settling'].includes(ch.state)) {
+      findings.push(finding({
+        code: 'CHANNEL_TERMINAL_STATE_CONTRADICTION', category: 'channel', severity: 'fail', confidence: 'confirmed',
+        title: 'Terminal event contradicts finalized channel storage',
+        summary: 'The requested block contains a matching terminal event, while finalized storage still reports an active channel. Cross-check an independent archive RPC.',
+      }));
+    }
     data.terminalProof = {
       event: proof.eventName,
+      evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
+      authenticatedFinality: false,
+      stateInclusionVerified: false,
+      receiptSignatureVerified: false,
+      voucherAttribution: proof.voucherAttribution,
       block: proof.block.toString(),
       txHash: proof.tx,
       paid: proof.paid,
@@ -181,7 +195,7 @@ export async function checkChannel({
         category: 'channel',
         severity: 'ok',
         confidence: 'confirmed',
-        title: 'Channel settled on finalized chain',
+        title: 'RPC evidence records a finalized settlement',
         summary: `Finalized ${proof.eventName} confirmed at block ${proof.block} (tx ${proof.tx}).`,
         evidence: data.terminalProof,
       }));
@@ -191,7 +205,7 @@ export async function checkChannel({
           category: 'channel',
           severity: 'ok',
           confidence: 'confirmed',
-          title: 'Agent voucher mint confirmed in settlement extrinsic',
+          title: 'Settlement extrinsic records issuance to the supplied recipient',
           summary: `Issued ${formatFlop(proof.mint, 4)} agent voucher units in block ${proof.block}.`,
           evidence: data.terminalProof,
         }));
@@ -211,10 +225,10 @@ export async function checkChannel({
           category: 'channel',
           severity: 'warn',
           confidence: 'likely',
-          title: 'No matching assets.Issued voucher event observed in settlement extrinsic',
+          title: 'Voucher attribution remains unresolved',
           summary: `Settlement succeeded at block ${proof.block}, and attribution for an agent voucher issuance could not be established.`,
           evidence: data.terminalProof,
-          recommendations: ['Inspect the wallet with `flop-doctor wallet <address>` to verify retainedMint.pending and asset balance.'],
+          recommendations: ['Inspect the wallet with `flop-inspect wallet <address>` to verify retainedMint.pending and asset balance.'],
         }));
       }
     } else {
@@ -224,11 +238,11 @@ export async function checkChannel({
         severity: 'warn',
         confidence: 'confirmed',
         title: 'Channel closed via timeout refund (0 vouchers)',
-        summary: `Finalized TimedOutRefunded confirmed at block ${proof.block}, refunding ${formatFlop(proof.refunded, 4)} FLOP. This event proves a refund of escrow. Recovery fees are separate.`,
+        summary: `Finalized TimedOutRefunded confirmed at block ${proof.block}, refunding ${formatFlop(proof.refunded, 4)} FLOP. The RPC records a refund of escrow. Recovery fees are separate.`,
         evidence: data.terminalProof,
       }));
     }
-  } else {
+  } else if (ch.state === 'Absent') {
     findings.push(finding({
       code: 'CHANNEL_ABSENT_UNVERIFIED',
       category: 'channel',
@@ -240,6 +254,12 @@ export async function checkChannel({
       recommendations: [
         'Pass the known finalized event block via --at-block <height> and use an archive RPC if the block state is pruned.',
       ],
+    }));
+  } else if (atBlock !== null && !errors.some(error => error.source === 'blockEvidence')) {
+    findings.push(finding({
+      code: 'CHANNEL_TERMINAL_EVENT_NOT_FOUND', category: 'channel', severity: 'warn', confidence: 'confirmed',
+      title: 'Requested block did not contain a matching terminal event',
+      summary: 'Check the channel ID and the finalized status block given by the source of your hint.',
     }));
   }
 

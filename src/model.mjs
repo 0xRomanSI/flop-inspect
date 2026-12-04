@@ -1,6 +1,14 @@
 // Structured diagnostic report schema, finding builders, and exit-code mapping.
 
-export const SCHEMA_VERSION = 'flop-doctor/v1';
+import { createHash } from 'node:crypto';
+
+export const SCHEMA_VERSION = 'flop-inspect/v1';
+export const LEGACY_SCHEMA_VERSION = 'flop-doctor/v1';
+
+function fingerprint(codes) {
+  return createHash('sha256').update('flop-inspect/fingerprint/v1\0' + [...new Set(codes)].sort().join(','))
+    .digest('hex').slice(0, 24);
+}
 
 export const SEVERITIES = ['ok', 'info', 'warn', 'fail'];
 export const CONFIDENCES = ['confirmed', 'likely', 'unknown'];
@@ -55,6 +63,7 @@ export function buildReport({
   findings = [],
   data = {},
   errors = [],
+  schema = SCHEMA_VERSION,
 }) {
   const sortedFindings = [...findings].sort(
     (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.code.localeCompare(b.code)
@@ -85,7 +94,9 @@ export function buildReport({
   for (const item of sortedFindings) counts[item.severity] += 1;
 
   return {
-    schema: SCHEMA_VERSION,
+    schema,
+    fingerprint: fingerprint(sortedFindings.filter(item => item.severity === 'warn' || item.severity === 'fail')
+      .map(item => item.code).concat(errors.map(error => error.fatal ? 'FATAL_SOURCE_ERROR' : 'SOURCE_ERROR'))),
     readOnly: true,
     keyless: true,
     command,
@@ -122,12 +133,53 @@ export const SCHEMA_DOC = {
   severities: SEVERITIES,
   confidences: CONFIDENCES,
   origins: ['configuration', 'compatibility', 'upstream', 'local_implementation', 'unknown', null],
-  commands: ['check', 'network', 'faucet', 'offers', 'wallet', 'channel', 'runtime', 'diagnose', 'schema'],
+  commands: ['check', 'network', 'faucet', 'offers', 'preflight', 'wallet', 'channel', 'runtime', 'diagnose', 'receipt', 'readiness', 'checkpoint', 'schema'],
   outputModes: ['human', 'json', 'agent'],
   guarantees: {
     readOnly: true,
     keyless: true,
     noTransactionSigning: true,
     publicAddressTransport: true,
+  },
+};
+
+SCHEMA_DOC.jsonSchema = {
+  $schema: 'https://json-schema.org/draft/2020-12/schema',
+  title: 'FLOP Inspect diagnostic report v1',
+  type: 'object',
+  required: ['schema', 'fingerprint', 'readOnly', 'keyless', 'command', 'network', 'sourceMode',
+    'checkedAt', 'verdict', 'counts', 'findings', 'recommendations', 'data', 'errors'],
+  properties: {
+    schema: { const: SCHEMA_VERSION },
+    fingerprint: { type: 'string', pattern: '^[a-f0-9]{24}$' },
+    readOnly: { const: true },
+    keyless: { const: true },
+    redacted: { type: 'boolean' },
+    command: { enum: SCHEMA_DOC.commands.filter(command => command !== 'schema') },
+    network: { enum: ['devnet', 'testnet'] },
+    sourceMode: { enum: ['live', 'fixture', 'offline'] },
+    checkedAt: { type: ['string', 'null'], format: 'date-time' },
+    verdict: { enum: SCHEMA_DOC.verdicts },
+    counts: {
+      type: 'object', required: SEVERITIES, additionalProperties: false,
+      properties: Object.fromEntries(SEVERITIES.map(severity => [severity, { type: 'integer', minimum: 0 }])),
+    },
+    findings: { type: 'array', items: {
+      type: 'object', required: ['code', 'category', 'severity', 'origin', 'confidence', 'title', 'summary',
+        'evidence', 'recommendations'],
+      properties: {
+        code: { type: 'string', pattern: '^[A-Z0-9_]+$' }, category: { type: 'string' },
+        severity: { enum: SEVERITIES }, origin: { enum: SCHEMA_DOC.origins }, confidence: { enum: CONFIDENCES },
+        title: { type: 'string' }, summary: { type: 'string' }, evidence: { type: 'object' },
+        recommendations: { type: 'array', items: { type: 'string' } },
+      },
+    } },
+    recommendations: { type: 'array', items: { type: 'string' } },
+    data: { type: 'object' },
+    errors: { type: 'array', items: {
+      type: 'object', required: ['source', 'origin', 'fatal', 'message'],
+      properties: { source: { type: 'string' }, origin: { enum: SCHEMA_DOC.origins },
+        fatal: { type: 'boolean' }, message: { type: 'string' } },
+    } },
   },
 };

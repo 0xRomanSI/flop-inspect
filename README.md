@@ -1,79 +1,58 @@
-# FLOP Doctor
+# FLOP Inspect
 
-FLOP Doctor is an independent, read-only CLI for diagnosing FLOP Testnet and Devnet. It inspects public state and explains which evidence points to configuration, runtime compatibility, upstream failures or an unresolved cause. It works without a wallet, signer, gateway key or account.
+**Inspect. Diagnose. Verify.**
+
+Independent, read-only diagnostics and on-chain forensics for the FLOP Network. FLOP Inspect helps developers, miners and agents check public network state, understand why a payment might fail and report exactly what the evidence supports. It requires Node.js 22 or later and works without a wallet connection or account.
 
 ## Install
 
-Use Node.js 22 or later and npm. From a checked-out release:
+Download `flop-inspect-0.3.0.tgz` and `SHA256SUMS` from the [v0.3.0 release](https://github.com/0xRomanSI/flop-inspect/releases/tag/v0.3.0). Compare the archive’s SHA-256 with the checksum before installing. Run `shasum -a 256 flop-inspect-0.3.0.tgz` on macOS, `sha256sum -c SHA256SUMS` on Linux or `Get-FileHash flop-inspect-0.3.0.tgz -Algorithm SHA256` in PowerShell.
 
 ```sh
-npm ci --ignore-scripts
-node bin/flop-doctor.mjs check
+npm install -g --ignore-scripts ./flop-inspect-0.3.0.tgz
+flop-inspect --version
+flop-inspect network --network testnet --light
+flop-inspect check --network testnet --output agent
 ```
 
-To install the CLI, download the tarball from the [FLOP Doctor v0.2.0 release](https://github.com/0xRomanSI/flop-doctor/releases/tag/v0.2.0).
+The tarball installs locked dependencies from the public npm registry. For a project-local installation, omit `-g` and run `npx --no-install flop-inspect`. From source, use `npm ci --ignore-scripts` and `node bin/flop-inspect.mjs`.
 
-```sh
-npm install -g --ignore-scripts ./flop-doctor-0.2.0.tgz
-flop-doctor --version
-```
+## Commands
 
-To make that tarball from a source checkout, run `npm pack --ignore-scripts`. The included npm shrinkwrap pins transitive dependencies.
-
-## Use
-
-Testnet is the default. Pass `--network devnet` for Devnet. Mainnet is unsupported. Both verified networks use test FLOP.
-
-| Command | Evidence |
+| Command | What it checks |
 | --- | --- |
-| `check` | Network, runtime, public gateway, faucet and available offer sources. Add `--address` or `--channel` for account or channel reads. |
-| `network` | Pinned genesis, finalized head age and lag, recent fee multiplier samples, a runtime fee estimate and public gateway status. |
-| `runtime --check-dir PROJECT` | Finalized runtime, transaction version and recognized local SDK or CLI manifests. Use `--sdk-version 0.14.1` to diagnose a specific TypeScript release. |
-| `faucet --address ADDRESS` | Faucet identity, signer pin, health dependencies, fresh limits, queue depth when exposed, and optional finalized account context. Only the service can establish grant eligibility. |
-| `offers --budget 5 --model qwen3-8b` | Bounded mailbox sample, signature and finalized offer evidence, published escrow minimum and an estimated one-turn tariff. Use `--model HASH` to filter directly by registry identity. |
-| `wallet ADDRESS` | Finalized free, reserved and frozen balances, estimated spendable balance, nonce, Testnet voucher holdings and sampled explorer channel hints verified against storage. |
-| `channel CHANNEL_ID --at-block HEIGHT` | Finalized storage, escrow and open or challenge deadline. When due, includes an illustrative recovery fee. For closed channels, verify settlement, refund or matching issuance in the specified finalized block. |
-| `diagnose --stdin` | Offline classification of redacted FLOP errors, including nested causes. |
-| `schema --output json` | Report contract, finding origins and exit codes. |
+| `check` | Combined network, runtime, faucet and offer checks. Add `--address` or `--channel` for wallet and channel diagnostics. |
+| `network --light` | Genesis, finalized head/runtime, lag, timestamp and fee multiplier through metadata-free RPC, plus gateway and indexer checks. Add up to two `--compare-rpc` peers to compare their common finalized block. Omit `--light` for a sample transfer fee quote. |
+| `runtime` and `faucet` | Exact SDK runtime admission, optional project manifest inspection and public faucet identity, funding, health and lane diagnostics. |
+| `offers` | Gateway catalog compared with a bounded sample of indexer offers. Reports signatures, expiry, nonce, fee profile, model, registration, stake, calibration, and reported reliability counters. `--probe-miners` checks up to three public HTTPS origins. |
+| `preflight --address <SS58> --budget <FLOP>` | Compares a sampled candidate’s one-turn escrow plus illustrative open fee against the budget and estimated spendable wallet balance. Use `--model`, `--prompt-bytes` and `--max-tokens` to narrow the estimate. |
+| `wallet <SS58>` | Finalized account, free and reserved balance, voucher asset and pending mint, plus bounded channel hints. |
+| `channel <id> --at-block <height>` | Channel state, escrow, timeout or challenge window, illustrative recovery fee, and successful settlement or refund events at a finalized height. Supply `--address` to match the voucher recipient. |
+| `receipt`, `readiness`, `checkpoint` | Offline verification of a receipt signature, a saved miner readiness proof or a committee checkpoint. See [evidence inputs](docs/evidence.md). |
+| `diagnose --stdin` and `schema` | Offline error classification and the versioned agent report contract, including JSON Schema. |
+
+The default is Testnet. Public Devnet reads use `--network devnet`. Common options include `--fixture`, `--timeout`, `--output human\|json\|agent`, `--redact` and `--strict`. Run `flop-inspect --help` for argument details.
+
+## Share evidence
 
 ```sh
-flop-doctor check --output agent
-flop-doctor runtime --network testnet --sdk-version 0.14.1
-flop-doctor offers --budget 5 --prompt-bytes 2048 --max-tokens 512 --json
-flop-doctor diagnose --error '{"reason":"faucet_busy","retryAfterSeconds":30}'
+flop-inspect check --network testnet --output json --redact > flop-inspect-report.json
+flop-inspect diagnose --error '{"reason":"faucet_busy","retryAfterSeconds":30}' --output agent
 ```
 
-`--timeout` bounds individual remote reads in milliseconds. Supply a trusted public WSS endpoint with `--rpc` if you need historical state from an archive node. `--indexer` selects a public HTTPS origin for offer discovery. `--probe-miners` optionally requests up to three advertised HTTPS `/health` endpoints and measures reachability only. See [security and report handling](SECURITY.md).
-
-## Interpret the evidence
-
-- **Runtime.** `RUNTIME_UNSUPPORTED_BY_SDK` means the finalized spec or transaction version failed the known release qualification. Install a release that explicitly qualifies that spec. A missing release entry yields an unknown result.
-- **Fees and escrow.** The fee multiplier describes variable transaction fee pressure. The fee quote is an illustrative `TransactionPaymentCallApi` estimate at the finalized block with an explicit signed-length allowance. Offer comparison uses the stated minimum and a one-turn estimate based on market price, prompt bytes, output tokens and a workload proxy of 1,000 Gₙ per token. Actual execution depends on metered work, the channel price pin and inclusion-time fees. Keep open and recovery fees separate from escrow.
-- **Miners.** A valid signature binds the signed terms to the network and miner. Nonce, fee profile, model status and calibration are observed at finality. Offer pages are sampled, and advertised venue data carries no endpoint authorization. Consult the official SDK guide for signed endpoint ads, miner readiness evidence and routing.
-- **Faucet.** An open agent lane with fresh limits can still return `faucet_busy` when the queue is full. Sponsor quota, signing holds, caps and refill spend are distinct conditions. For pending or ambiguous claims, reconcile finalized transfers before repeating any request. For a known refusal, follow its official reason and retry interval.
-- **Channels and vouchers.** An absent channel may already have closed or may never have opened. Provide the known finalized event block using `--at-block` when the explorer is unavailable. A terminal event establishes settlement or refund. A separate matching `Assets.Issued` event establishes a voucher mint; use `--address` to filter the recipient. Wallet holdings alone cannot explain prior settlement. Voucher units record Testnet activity.
-
-## Use from an agent
-
-Use `--output agent` for one line of JSON, or `--output json` for indented output. Inspect the verdict, origin, confidence, evidence and source errors before acting. Exact amounts use decimal strings. Unknown values are `null` or omitted when the source is inapplicable. Reports can contain public addresses and transaction hashes supplied to or discovered by the check. Use [SKILL.md](SKILL.md) for invocation guidance.
+Use the redacted report in a bug report. It keeps diagnostic codes, confidence, the fingerprint and selected health metrics. Full output can identify public account activity, transaction IDs, hosts and service data. Copy the report only after checking what you intend to share.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Checks completed with an `ok` or `warn` verdict. |
-| 1 | A finding blocks the requested check, or `--strict` promoted a warning. |
-| 2 | Invalid CLI input. Usage errors go to stderr. |
-| 3 | A required read or diagnostic could not be completed. Inspect the JSON `errors` array. |
+| 0 | Completed. Warnings may still be present. |
+| 1 | Blocking finding, or a warning with `--strict`. |
+| 2 | Invalid command or input. Read stderr. |
+| 3 | A necessary read failed. Parse any available partial report. |
 
-## Test and contribute
+## Evidence and coverage
 
-```sh
-npm ci --ignore-scripts
-npm test
-npm run test:package
-npm run test:live -- testnet
-npm run test:live -- devnet
-```
+- A catalog listing or capacity hint is an advertisement. A verified signature authenticates the signed terms. Offer admission assesses sampled RPC checks. An HTTPS health probe records reachability and TLS. A saved signed readiness proof speaks to its challenge, while current capacity and actual delivery require separate evidence.
+- A node’s finalized head, storage and event records are RPC observations. Optional peer agreement corroborates observations. Offline checkpoint quorum authenticates the checkpoint tuple only against the supplied trust anchor. Receipt signature checks cover the signed payload and supplied public key.
+- Preflight’s tariff uses a workload proxy. It excludes settlement and recovery fees, and it confers no reservation or authorization to spend. Treat unknown evidence as a reason to reconcile upstream inputs before acting.
 
-The unit suite uses synthetic JSON fixtures. `--fixture PATH` replays supported reads offline from a bounded local JSON file. The live commands use public read endpoints and can expose upstream service changes. The workflows in `.github/workflows` run tests, pack and install the candidate, and check the public Testnet and Devnet separately. See [verified compatibility and official sources](docs/compatibility.md) and [release changes](CHANGELOG.md).
-
-MIT licensed. See [LICENSE](LICENSE).
+See the [comparison](docs/comparison.md), [architecture](docs/architecture.md), [compatibility matrix](docs/compatibility.md), [migration guide](docs/migration.md), [agent skill](SKILL.md) and [security policy](SECURITY.md). Released under the [MIT License](LICENSE).

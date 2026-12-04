@@ -6,10 +6,43 @@ import { formatFlop, formatMultiplier, PLANCK, sanitizeText } from '../format.mj
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
 
-export async function checkNetwork({ provider, profile, now = Date.now() }) {
+export async function checkNetwork({ provider, profile, now = Date.now(), light = false, includeServices = true, indexers = profile.defaultIndexers, peers = [] }) {
   const findings = [];
   const errors = [];
   const data = {};
+
+  const peerReads = Promise.all(peers.map(async url => {
+    try {
+      return { url, ...await provider.compareRpc(url) };
+    } catch {
+      return { url, status: 'unavailable', authenticatedFinality: false };
+    }
+  }));
+  const services = includeServices ? checkServices({ provider, profile, indexers }) : null;
+  async function finish(snapshot) {
+    if (services) {
+      const serviceResult = await services;
+      findings.push(...serviceResult.findings);
+      errors.push(...serviceResult.errors);
+      Object.assign(data, serviceResult.data);
+    }
+    if (peers.length) {
+      data.rpcPeers = await peerReads;
+      for (const peer of data.rpcPeers) {
+        const disagree = ['diverge', 'genesis_mismatch'].includes(peer.status);
+        findings.push(finding({
+          code: disagree ? 'RPC_PEER_CONTRADICTION' : peer.status === 'agree' ? 'RPC_PEER_AGREEMENT' : 'RPC_PEER_UNAVAILABLE',
+          category: 'network', severity: disagree ? 'fail' : peer.status === 'agree' ? 'info' : 'warn',
+          confidence: peer.status === 'unavailable' ? 'unknown' : 'confirmed',
+          title: disagree ? 'RPC observations contradict each other' : peer.status === 'agree'
+            ? 'RPCs agree at their common finalized height' : 'RPC comparison unavailable',
+          summary: 'Cross-RPC agreement is corroboration. An authenticated checkpoint is a separate form of evidence.',
+          evidence: peer,
+        }));
+      }
+    }
+    return { findings, data, errors, snapshot };
+  }
 
   let snapshot;
   try {
@@ -31,7 +64,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
         'Do not submit new transactions while finalized chain state cannot be read.',
       ],
     }));
-    return { findings, data, errors, snapshot: null };
+    return finish(null);
   }
 
   if (snapshot.genesisMismatch) {
@@ -51,15 +84,19 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
         'Point --rpc back to the official network endpoint.',
       ],
     }));
-    return { findings, data: { snapshot }, errors, snapshot };
+    data.snapshot = snapshot;
+    return finish(snapshot);
   }
 
   data.chain = {
     chainName: snapshot.chainName,
     genesisHash: snapshot.genesisHash,
     finalizedNumber: snapshot.finalizedNumber.toString(),
-    bestNumber: snapshot.bestNumber.toString(),
-    finalityLagBlocks: Number(snapshot.bestNumber - snapshot.finalizedNumber),
+    bestNumber: snapshot.bestNumber?.toString() ?? null,
+    finalityLagBlocks: snapshot.bestNumber === null ? null : Number(snapshot.bestNumber - snapshot.finalizedNumber),
+    finalizedHash: snapshot.finalizedHash,
+    evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
+    authenticatedFinality: false,
     timestampMs: snapshot.timestampMs,
     specName: snapshot.specName,
     specVersion: snapshot.specVersion,
@@ -73,12 +110,19 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
     category: 'network',
     severity: 'ok',
     confidence: 'confirmed',
-    title: 'Pinned genesis and finalized head verified',
+    title: 'RPC reports the pinned genesis and a finalized head',
     summary: `Chain ${snapshot.chainName} finalized at block ${snapshot.finalizedNumber} (runtime ${snapshot.specName}/${snapshot.specVersion}).`,
     evidence: { genesisHash: snapshot.genesisHash, finalizedNumber: snapshot.finalizedNumber.toString() },
   }));
 
-  const lag = snapshot.bestNumber - snapshot.finalizedNumber;
+  const lag = snapshot.bestNumber === null ? null : snapshot.bestNumber - snapshot.finalizedNumber;
+  if (lag === null || lag < 0n || snapshot.specVersion === null || snapshot.timestampMs === null) {
+    findings.push(finding({
+      code: 'RPC_FINALIZED_EVIDENCE_PARTIAL', category: 'network', severity: 'warn', confidence: 'unknown',
+      title: 'Some public chain observations are incomplete or inconsistent',
+      summary: 'Check the best height, finalized runtime and finalized timestamp in the chain report.',
+    }));
+  }
   if (lag > 32n) {
     findings.push(finding({
       code: 'FINALITY_LAG_HIGH',
@@ -155,7 +199,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
           evidence: data.feeMultiplier,
           recommendations: [
             'Check current call-specific fees and your fee allowance before opening or recovering a channel.',
-            'Run `flop-doctor offers --budget <flop>` to compare published escrow requirements with your budget.',
+            'Run `flop-inspect offers --budget <flop>` to compare published escrow requirements with your budget.',
           ],
         }));
       } else if (fee.median > FEE_ELEVATED) {
@@ -182,20 +226,27 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
           evidence: data.feeMultiplier,
         }));
       }
+    } else if (provider.sourceMode === 'live') {
+      errors.push({ source: 'feeMultiplier', fatal: false, message: 'No fixed-width finalized fee multiplier was readable.' });
     }
   } catch (error) {
     errors.push({ source: 'feeMultiplier', fatal: false, message: sanitizeText(error?.message, 160) });
   }
 
-  try {
-    const fee = await provider.getFeeQuote('transfer');
-    data.feeQuote = fee === null ? null : { call: 'balances.transferKeepAlive', raw: fee.toString(),
-      flop: formatFlop(fee, 18), block: snapshot.finalizedNumber.toString(), illustrative: true };
-    if (fee === null && provider.sourceMode === 'live') {
-      errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime cannot quote this sample call.' });
+  if (!light) {
+    try {
+      const [fee, deep] = await Promise.all([
+        provider.getFeeQuote('transfer'), provider.getDeepSnapshot().catch(() => null),
+      ]);
+      data.chain.basePerTurn = deep?.basePerTurn?.toString() ?? data.chain.basePerTurn;
+      data.feeQuote = fee === null ? null : { call: 'balances.transferKeepAlive', raw: fee.toString(),
+        flop: formatFlop(fee, 18), block: snapshot.finalizedNumber.toString(), illustrative: true };
+      if (fee === null && provider.sourceMode === 'live') {
+        errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime cannot quote this sample call.' });
+      }
+    } catch {
+      errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime fee quote was unavailable.' });
     }
-  } catch {
-    errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime fee quote was unavailable.' });
   }
 
   // Voucher campaign status
@@ -218,16 +269,35 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
     }));
   }
 
+  return finish(snapshot);
+}
+
+export async function checkServices({ provider, profile, indexers = profile.defaultIndexers }) {
+  const findings = [];
+  const errors = [];
+  const data = {};
+  const indexerChecks = Promise.all(indexers.map(async origin => {
+    try {
+      const res = await provider.fetchJson(new URL('/api/session-offers?limit=1', origin).href);
+      const declaredGenesis = res.data?.network?.genesisHash;
+      const genesisMatches = typeof declaredGenesis === 'string'
+        ? declaredGenesis.toLowerCase() === profile.genesisHash : null;
+      return { origin, httpStatus: res.status, healthy: res.ok && Array.isArray(res.data?.data),
+        genesisMatches, evidenceBasis: 'indexer_response' };
+    } catch {
+      return { origin, httpStatus: null, healthy: false, genesisMatches: null, evidenceBasis: 'indexer_response' };
+    }
+  }));
   // Gateway health (advisory: direct wallet sessions do not require gateway)
   if (profile.gateway) {
     try {
       const res = await provider.fetchJson(`${profile.gateway}/health`);
       const body = res.data && typeof res.data === 'object' ? res.data : {};
       const observedGen = body.network?.observed_genesis_hash?.toLowerCase?.() ?? null;
-      const genesisOk = observedGen === null ? null : observedGen === snapshot.genesisHash;
+      const genesisOk = observedGen === null ? null : observedGen === profile.genesisHash;
       const healthy = res.ok && body.status === 'ok' && body.connected !== false && body.syncing !== true && genesisOk !== false;
       let models = [];
-      if (healthy) {
+      {
         try {
           const cat = await provider.fetchJson(`${profile.gateway}/v1/models`);
           if (cat.ok && Array.isArray(cat.data?.data)) {
@@ -284,5 +354,13 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
     }
   }
 
-  return { findings, data, errors, snapshot };
+  data.indexers = await indexerChecks;
+  if (data.indexers.some(indexer => !indexer.healthy || indexer.genesisMatches === false)) {
+    findings.push(finding({
+      code: 'INDEXER_SERVICE_DEGRADED', category: 'network', severity: 'warn', confidence: 'confirmed',
+      title: 'An offer indexer is unavailable, malformed or reports a different genesis',
+      summary: 'Treat indexer listings as discovery hints and independently check offer signatures against the network pin.',
+    }));
+  }
+  return { findings, data, errors };
 }
