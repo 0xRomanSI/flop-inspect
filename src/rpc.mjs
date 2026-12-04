@@ -1,5 +1,4 @@
 // One bounded WebSocket with a deliberately small, read-only RPC surface.
-import { HttpProvider } from '@polkadot/api';
 import WebSocket from 'ws';
 import { resolveExternalUrl, TransportReadError } from './net.mjs';
 
@@ -18,8 +17,8 @@ export function isReadOnlyRpc(method, params = []) {
   return READ_METHODS.has(method) || (method === 'state_call' && READ_CALLS.has(params[0]));
 }
 
-export async function openRpc(rpcUrl, options) {
-  const { timeoutMs } = options;
+export async function openRpc(rpcUrl, options = {}) {
+  const { timeoutMs = 20_000 } = options;
   const { url, lookup } = await resolveExternalUrl(rpcUrl, { ...options, protocols: ['wss:'] });
   const socket = new WebSocket(url, {
     lookup, handshakeTimeout: timeoutMs, maxPayload: 16 * 1024 * 1024,
@@ -54,15 +53,14 @@ export async function openRpc(rpcUrl, options) {
     socket.once('close', () => reject(unavailable()));
   });
 
-  // Use the API's non-subscribing provider interface while carrying reads over WSS.
-  const provider = new HttpProvider('https://unused.invalid');
-  provider.on = () => () => {};
-  provider.disconnect = async () => socket.terminate();
-  provider.send = (method, params = []) => {
+  const send = (method, params = []) => {
     if (!isReadOnlyRpc(method, params)) {
-      return Promise.reject(new Error(`Doctor RPC method is outside its read allowlist: ${method}`));
+      return Promise.reject(new TransportReadError('RPC method refused by the read allowlist', 'RPC_METHOD_REFUSED'));
     }
     if (socket.readyState !== WebSocket.OPEN) return Promise.reject(unavailable());
+    if (pending.size >= 256 || id >= 2_000) {
+      return Promise.reject(new TransportReadError('Public RPC read budget exceeded', 'RPC_LIMIT'));
+    }
     const requestId = ++id;
     return new Promise((resolve, reject) => {
       const finish = (error, result) => {
@@ -80,5 +78,5 @@ export async function openRpc(rpcUrl, options) {
       });
     });
   };
-  return provider;
+  return { send, disconnect: async () => socket.terminate() };
 }

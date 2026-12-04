@@ -97,7 +97,13 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
     return { findings, data, errors };
   }
 
-  const { SUPPORTED_SPEC_VERSIONS } = await import('@flop-labs/sdk');
+  if (snapshot.specVersion === null || snapshot.transactionVersion === null || snapshot.specName === null) {
+    errors.push({ source: 'rpc', fatal: true, message: 'The finalized runtime version is unavailable.' });
+    return { findings, data, errors };
+  }
+  const sdk = await import('@flop-labs/sdk').catch(() => null);
+  if (!sdk) errors.push({ source: 'sdk', fatal: false, origin: 'compatibility', message: 'The SDK runtime allowlist could not be loaded.' });
+  const SUPPORTED_SPEC_VERSIONS = sdk?.SUPPORTED_SPEC_VERSIONS;
   const qualified = { transactionVersion: 2, supportedSpecVersions: SUPPORTED_SPEC_VERSIONS };
   const packages = [
     { name: '@flop-labs/sdk', version: SDK_VERSION, ...qualified },

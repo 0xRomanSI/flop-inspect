@@ -285,7 +285,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
             summary: `Wallet holds ${formatFlop(wallet.free, 4)} FLOP with nonce ${wallet.nonce}. Qualifying spend history and 24h rolling limits are enforced server-side on signed claim submission.`,
             evidence: data.walletFaucetEligibility,
             recommendations: [
-              'Classify a redacted refusal using flop-doctor diagnose and reconcile ambiguous grants against finalized transfers.',
+              'Classify a redacted refusal using flop-inspect diagnose and reconcile ambiguous grants against finalized transfers.',
             ],
           }));
         }

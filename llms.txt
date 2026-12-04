@@ -1,11 +1,11 @@
-# FLOP Doctor
+# FLOP Inspect
 
-> Independent keyless, read-only diagnostic CLI for FLOP Testnet and Devnet.
+> Independent, read-only diagnostics and on-chain forensics for FLOP Testnet and Devnet.
 
-- [README](README.md) — installation, commands and evidence interpretation.
-- [Agent skill](SKILL.md) — safe invocation and report handling.
-- [Compatibility](docs/compatibility.md) — verified public surfaces and upstream references.
-- [Security](SECURITY.md) — network trust and privacy boundaries.
-- [Changelog](CHANGELOG.md) — release notes.
+- [README](README.md)
+- [Agent skill](SKILL.md)
+- [Evidence input formats](docs/evidence.md)
+- [Architecture](docs/architecture.md)
+- [Compatibility](docs/compatibility.md)
 
-Use `flop-doctor check --output agent` for structured output. Use `flop-doctor schema --output agent` for report fields and exit codes.
+Run `flop-inspect check --output agent` for structured output and `flop-inspect schema --output agent` for the report contract. Add `--redact` for shareable output.

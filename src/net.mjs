@@ -158,6 +158,10 @@ function getPinned({ url, lookup }, { headers, signal }) {
         ok: status >= 200 && status < 300,
         headers: new Headers(rawHeaders),
         body: Readable.toWeb(response),
+        tls: {
+          protocol: response.socket.getProtocol(),
+          authorized: response.socket.authorized,
+        },
       });
     });
     request.once('error', reject);
@@ -217,7 +221,7 @@ export async function safeFetchJson(rawUrl, {
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: accept,
-        'User-Agent': 'flop-doctor',
+        'User-Agent': 'flop-inspect',
       },
     };
     response = await (fetcher ? fetcher(parsed.href, options) : getPinned(target, options));
@@ -248,6 +252,7 @@ export async function safeFetchJson(rawUrl, {
     latencyMs,
     headers,
     data,
+    tls: response.tls ?? null,
     rawText,
   };
 }

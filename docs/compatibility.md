@@ -12,9 +12,9 @@ Verified on 2026-12-04 against public endpoints and published packages.
 | Vouchers | Pinned agent asset, RetainedMint cutoff and pending storage, finalized event attribution | No voucher asset pin |
 | Channel history | Explicit finalized block, with FLOPScan as an optional hint | Explicit finalized block |
 
-Mainnet is unsupported.
+The gateway client package was verified at `@flop-labs/client@0.2.3`. Inspect reads public gateway routes without the client or gateway credentials. Mainnet is unsupported.
 
-Doctor uses the exact `SUPPORTED_SPEC_VERSIONS` export from `@flop-labs/sdk@0.15.0`. Releases `@flop-labs/cli@0.11.0` and `flop-sdk==0.6.0` were checked against published package metadata and the Python wheel. Runtime versions `1014043` through `1014046` are gaps in the current SDK allowlist. A lock or manifest range alone cannot qualify a local installation. Runtime admission is independent of current service availability. Live Testnet reads confirmed an open channel, a timeout refund, a cooperative settlement and a matching agent voucher issuance.
+FLOP Inspect uses the exact `SUPPORTED_SPEC_VERSIONS` export from `@flop-labs/sdk@0.15.0`. Releases `@flop-labs/cli@0.11.0` and `flop-sdk==0.6.0` were checked against published package metadata and the Python wheel. Runtime versions `1014043` through `1014046` are gaps in the current SDK allowlist. A lock or manifest range alone cannot qualify a local installation. Runtime admission is independent of current service availability. Channel events and voucher attribution are covered by offline fixtures. A separate public Testnet replay verified a successful settlement event and matching voucher issuance at block 757492. The repeatable live smoke test uses a synthetic public address and an absent channel ID.
 
 ## Official references
 
@@ -27,6 +27,6 @@ Doctor uses the exact `SUPPORTED_SPEC_VERSIONS` export from `@flop-labs/sdk@0.15
 
 ## Release verification
 
-Run `npm ci --ignore-scripts`, `npm test` and `npm run test:package`. The pack smoke test installs the candidate into a temporary standalone project and checks the CLI. Run `npm run test:live -- testnet` and `npm run test:live -- devnet` for public compatibility. Both use a synthetic public address and zero channel ID. They require read access to the public sources and can report upstream failures separately from runtime qualification.
+Run `npm ci --ignore-scripts`, `npm test` and `npm run test:package`. The pack smoke test installs the candidate into a temporary standalone project and checks the CLI. Run `npm run test:live -- testnet` and `npm run test:live -- devnet` for public compatibility. Both use a synthetic public address and zero channel ID. The gateway and indexer are checked independently. They require read access to the public sources and can report upstream failures separately from runtime qualification.
 
 Review the packed file list with `npm pack --dry-run --ignore-scripts`. The GitHub Actions workflows test the package on supported Node versions and run the public checks independently of pull requests.

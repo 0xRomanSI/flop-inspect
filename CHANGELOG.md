@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 · 2026-12-04
+
+- Renamed the package and primary executable to FLOP Inspect. Kept the legacy alias and its schema label.
+- Added metadata-independent public RPC checks, optional peer corroboration and independent gateway, faucet and indexer results.
+- Compared the gateway catalog with bounded signed offer samples, added miner registration and stake evidence, and separated admission checks from service readiness.
+- Added read-only paid inference preflight for estimated escrow, opening fees and wallet affordability.
+- Distinguished settlement and voucher RPC observations from offline cooperative receipt, saved readiness and committee checkpoint verification.
+- Added a JSON Schema, stable diagnostic fingerprint and opt-in shareable report projection.
+
 ## 0.2.0 · 2026-12-04
 
 - Qualified Testnet and Devnet runtime `1014047` against the published SDK `0.15.0` allowlist. Added explicit compatibility results for installed packages where release evidence is available.

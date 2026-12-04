@@ -60,7 +60,7 @@ export function diagnoseErrorInput(rawInput) {
     add('MINER_503_FEE_CONGESTION', 'offers', 'upstream', 'fail', 'confirmed',
       'Miner reported a fee-related session refusal',
       'The response links admission to the fee level for this request.',
-      ['Check flop-doctor network for current fee evidence and compare the reported escrow floor with the approved budget.'],
+      ['Check flop-inspect network for current fee evidence and compare the reported escrow floor with the approved budget.'],
       { declaredMinFlop: floor });
   } else if (/escrow_below_miner_minimum|min_flop_per_turn|minEscrowFlop|minimumFlop|escrow of at least [0-9.]+ FLOP/i.test(text)) {
     add('MINER_402_BELOW_MINIMUM', 'offers', 'configuration', 'fail', 'confirmed',
@@ -100,7 +100,7 @@ export function diagnoseErrorInput(rawInput) {
   } else if (/\bagent_spend_missing\b/i.test(text)) {
     add('FAUCET_REFILL_SPEND_MISSING', 'faucet', 'configuration', 'warn', 'confirmed',
       'Faucet reported missing qualifying refill spend', 'The service did not find enough eligible finalized inference spend after the prior grant.',
-      ['Verify a known settlement with flop-doctor channel --at-block and check the current faucet policy.']);
+      ['Verify a known settlement with flop-inspect channel --at-block and check the current faucet policy.']);
   } else if (/\b(?:signing_held|transfer_failed|transfer_preparation_failed)\b/i.test(text)) {
     add('FAUCET_SERVICE_REFUSAL', 'faucet', 'upstream', 'warn', 'confirmed',
       'Faucet reported a signing or transfer error', 'The reported reason describes a service-side problem.',
@@ -113,7 +113,7 @@ export function diagnoseErrorInput(rawInput) {
   if (/sponsor/i.test(String(rawInput)) && /daily_limit_reached/i.test(text)) {
     add('FAUCET_SPONSOR_HEALTH_FALSE_NEGATIVE', 'faucet', 'upstream', 'info', 'likely',
       'Sponsor quota may explain faucet health', 'Agent claims and miner or validator sponsorship use distinct lanes.',
-      ['Check public faucet dependencies, signing holds, and freshness with flop-doctor faucet.']);
+      ['Check public faucet dependencies, signing holds, and freshness with flop-inspect faucet.']);
   }
 
   if (/bad signature|AncientBirthBlock|stale.*era/i.test(text)) {
@@ -134,28 +134,28 @@ export function diagnoseErrorInput(rawInput) {
   if (/RUNTIME_INCOMPATIBLE|RUNTIME_UNQUALIFIED|Unsupported runtime spec version/i.test(text)) {
     add('RUNTIME_SDK_INCOMPATIBLE', 'runtime', 'compatibility', 'fail', 'confirmed',
       'SDK reported an incompatible runtime', 'The loaded release rejected the active runtime version.',
-      ['Compare the installed release and exact runtime allowlist with flop-doctor runtime --check-dir.']);
+      ['Compare the installed release and exact runtime allowlist with flop-inspect runtime --check-dir.']);
   }
   if (/timeout not yet due/i.test(text)) {
     add('RECOVERY_TIMEOUT_NOT_DUE', 'channel', 'configuration', 'warn', 'confirmed',
       'Timeout recovery was attempted before eligibility', 'The channel timeout requires a block beyond the open deadline.',
-      ['Inspect the channel with flop-doctor channel and recheck at the reported finalized height.']);
+      ['Inspect the channel with flop-inspect channel and recheck at the reported finalized height.']);
   }
   if (/\b(?:RPC unreachable|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network_unavailable)\b/i.test(text)) {
     add('RPC_TRANSPORT_UNAVAILABLE', 'network', 'unknown', 'fail', 'likely',
       'RPC or HTTP transport failed', 'The error alone does not isolate a client, DNS, transport or upstream availability issue.',
-      ['Run flop-doctor network. Reconcile any uncertain write separately before retrying it.']);
+      ['Run flop-inspect network. Reconcile any uncertain write separately before retrying it.']);
   }
   if (/\bpayment_required\b|Direct public payment-proof settlement is not enabled/i.test(text) && !isOpen) {
     add('GATEWAY_PAYMENT_ADMISSION', 'network', 'configuration', 'warn', 'likely',
       'Gateway request hit a payment or admission requirement',
       'Gateway access credentials and direct wallet-funded miner sessions follow different admission paths.',
-      ['Check the current official gateway access model and use flop-doctor offers to inspect direct wallet-funded candidates.']);
+      ['Check the current official gateway access model and use flop-inspect offers to inspect direct wallet-funded candidates.']);
   }
   if (!findings.length) {
     add(text ? 'UNCLASSIFIED_ERROR' : 'EMPTY_ERROR_INPUT', 'diagnose', text ? 'unknown' : 'configuration', 'warn', 'unknown',
       text ? 'No recognized failure reason' : 'No error text provided',
-      'Provide redacted service reason codes and nested causes, or run flop-doctor check for live evidence.');
+      'Provide redacted service reason codes and nested causes, or run flop-inspect check for live evidence.');
   }
   return { findings, data: { matchedCodes: findings.map(item => item.code), segmentCount: segments.length }, errors: [] };
 }

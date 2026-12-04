@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const dir = mkdtempSync(join(tmpdir(), 'flop-doctor-package-'));
+const dir = mkdtempSync(join(tmpdir(), 'flop-inspect-package-'));
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const npm = process.env.npm_execpath;
 assert.ok(npm, 'Run with npm run test:package');
@@ -27,6 +27,9 @@ try {
   assert.equal(run([entry, '--version'], dir).trim(), pkg.version);
   const report = JSON.parse(run([entry, 'diagnose', '--error', 'unclassified smoke sample', '--output', 'agent'], dir));
   assert.equal(report.readOnly, true);
+  assert.equal(report.schema, 'flop-inspect/v1');
+  const legacy = join(dir, 'node_modules', pkg.name, pkg.bin['flop-doctor']);
+  assert.equal(JSON.parse(run([legacy, 'schema', '--output', 'agent'], dir)).schema, 'flop-doctor/v1');
   assert.equal(report.sourceMode, 'offline');
   console.log(`Packed and installed ${pkg.name}@${pkg.version}`);
 } finally {

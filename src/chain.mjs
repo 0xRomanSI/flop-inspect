@@ -1,11 +1,11 @@
 // Keyless Substrate read adapter and offline fixture provider.
 // Strictly read-only: no transaction signing, no key loading, no extrinsic submission.
 
-import { ApiPromise } from '@polkadot/api';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { safeFetchJson, TransportReadError } from './net.mjs';
 import { openRpc } from './rpc.mjs';
+import { readPublicSnapshot, readPublicFees, comparePublicFinality } from './public-chain.mjs';
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -74,8 +74,17 @@ export async function connectChain({
   expectedGenesisHash = null,
   timeoutMs = 25_000,
   lookup,
+  rpc = null,
 }) {
-  const provider = await openRpc(rpcUrl, { lookup, timeoutMs });
+  const transport = rpc ?? await openRpc(rpcUrl, { lookup, timeoutMs });
+  const { ApiPromise, HttpProvider } = await import('@polkadot/api').catch(async error => {
+    await transport.disconnect();
+    throw error;
+  });
+  const provider = new HttpProvider('https://unused.invalid');
+  provider.on = () => () => {};
+  provider.send = transport.send;
+  provider.disconnect = transport.disconnect;
   let observedGenesisHash;
   try {
     observedGenesisHash = await provider.send('chain_getBlockHash', [0]);
@@ -87,7 +96,7 @@ export async function connectChain({
     await provider.disconnect();
     throw error;
   }
-  if (observedGenesisHash !== expectedGenesisHash) {
+  if (expectedGenesisHash && observedGenesisHash !== expectedGenesisHash.toLowerCase()) {
     await provider.disconnect();
     return { api: null, genesisMismatch: true, observedGenesisHash, expectedGenesisHash };
   }
@@ -114,72 +123,6 @@ export async function connectChain({
     genesisMismatch: false,
     observedGenesisHash,
     expectedGenesisHash: expectedGenesisHash ? expectedGenesisHash.toLowerCase() : null,
-  };
-}
-
-/** Read a consistent finalized snapshot from a live Substrate API instance. */
-export async function readChainSnapshot(api) {
-  const [finalizedHash, bestHeader, chainName] = await Promise.all([
-    api.rpc.chain.getFinalizedHead(),
-    api.rpc.chain.getHeader(),
-    api.rpc.system.chain(),
-  ]);
-  const [at, finalizedHeader] = await Promise.all([
-    api.at(finalizedHash),
-    api.rpc.chain.getHeader(finalizedHash),
-  ]);
-  const timestamp = at.query?.timestamp?.now ? await at.query.timestamp.now() : null;
-  let cutoff = null;
-  if (at.query?.retainedMint?.cutoff) {
-    const rawCutoff = await at.query.retainedMint.cutoff();
-    if (rawCutoff.isSome) cutoff = big(rawCutoff.unwrap());
-  }
-  const basePerTurn = at.consts?.computeChannel?.basePerTurn ? big(at.consts.computeChannel.basePerTurn) : null;
-  const maxSettlementTurns = at.consts?.computeChannel?.maxSettlementTurns
-    ? Number(at.consts.computeChannel.maxSettlementTurns.toString())
-    : null;
-
-  return {
-    genesisHash: api.genesisHash.toHex().toLowerCase(),
-    chainName: chainName.toString(),
-    finalizedHash: finalizedHash.toHex(),
-    finalizedNumber: big(finalizedHeader.number),
-    bestNumber: big(bestHeader.number),
-    timestampMs: timestamp ? Number(timestamp.toString()) : null,
-    specName: at.runtimeVersion.specName.toString(),
-    specVersion: Number(at.runtimeVersion.specVersion.toString()),
-    transactionVersion: Number(at.runtimeVersion.transactionVersion.toString()),
-    voucherCutoffBlock: cutoff,
-    basePerTurn,
-    maxSettlementTurns,
-    at,
-  };
-}
-
-/** Sample transactionPayment.nextFeeMultiplier across recent finalized blocks. */
-export async function sampleFeeMultiplier(api, finalizedNumber, { samples = 9, spacing = 10n } = {}) {
-  const heights = [];
-  for (let i = 0n; i < BigInt(samples); i++) {
-    const h = finalizedNumber - i * spacing;
-    if (h >= 0n) heights.push(h);
-  }
-  if (!heights.length) return { samples: [], min: null, median: null, max: null };
-
-  const reads = await Promise.allSettled(heights.map(async height => {
-    const hash = await api.rpc.chain.getBlockHash(height);
-    const at = await api.at(hash);
-    const read = at.query.transactionPayment?.nextFeeMultiplier;
-    return read ? big(await read()) : null;
-  }));
-  const values = reads.filter(read => read.status === 'fulfilled' && read.value !== null).map(read => read.value);
-  if (!values.length) throw new TransportReadError('No finalized fee samples available', 'FEE_SAMPLES_UNAVAILABLE');
-  const sorted = [...values].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return {
-    samples: values,
-    requestedSamples: heights.length,
-    min: sorted[0],
-    median: sorted[sorted.length >> 1],
-    max: sorted[sorted.length - 1],
   };
 }
 
@@ -280,7 +223,10 @@ export async function readBlockEvidence(api, finalizedNumber, height) {
     throw new Error(`Requested block ${target} is outside finalized history (head ${finalizedNumber})`);
   }
   const hash = await api.rpc.chain.getBlockHash(target);
-  const [signed, events] = await Promise.all([api.rpc.chain.getBlock(hash), api.query.system.events.at(hash)]);
+  const [signed, at] = await Promise.all([api.rpc.chain.getBlock(hash), api.at(hash)]);
+  if (signed.block.header.hash.toHex() !== hash.toHex() ||
+      big(signed.block.header.number) !== target) throw new Error('Historical RPC block identity is inconsistent');
+  const events = await at.query.system.events();
   return signed.block.extrinsics.map((ext, index) => ({
     tx: ext.hash.toHex(),
     pallet: ext.method.section,
@@ -321,12 +267,13 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
       ? events.filter(e => e.name === 'assets.Issued' && String(e.args?.[0]).toLowerCase() === targetAsset &&
           (!wallet || normalized(e.args?.[1]) === wallet))
       : [];
-    const mint = issuance.length === 1 ? BigInt(issuance[0].args[2]) : null;
+    const mint = issuance.length === 1 && wallet ? BigInt(issuance[0].args[2]) : null;
     return {
       paid,
       eventName: terminal[0].name,
       mint,
-      voucherRecipient: mint !== null ? issuance[0].args[1] : null,
+      voucherRecipient: issuance.length === 1 ? issuance[0].args[1] : null,
+      voucherAttribution: issuance.length === 1 ? (wallet ? 'supplied_recipient_matched' : 'same_extrinsic_candidate') : 'unresolved',
       minerPaid: paid ? BigInt(terminal[0].args[1]) : null,
       burned: paid && terminal[0].args[2] !== undefined ? BigInt(terminal[0].args[2]) : null,
       aggregateGn: paid && terminal[0].args[3] !== undefined ? BigInt(terminal[0].args[3]) : null,
@@ -348,41 +295,70 @@ export function createLiveProvider({
   lookup,
 }) {
   let apiPromise = null;
+  let rpcPromise;
   let snapshotCache;
+  let deepCache;
   let feeCache;
   let profileCache;
 
-  async function ensureApi() {
-    if (!apiPromise) {
-      const targetRpc = rpcUrl || profile.rpcWss;
-      apiPromise = connectChain({
-        rpcUrl: targetRpc,
-        expectedGenesisHash: profile.genesisHash,
-        timeoutMs,
-        lookup,
-      });
-    }
+  function ensureRpc() {
+    rpcPromise ??= openRpc(rpcUrl || profile.rpcWss, { timeoutMs, lookup });
+    return rpcPromise;
+  }
+
+  function ensureApi() {
+    // Metadata uses a separate bounded connection. Its failure cannot close the public-read connection.
+    apiPromise ??= connectChain({ rpcUrl: rpcUrl || profile.rpcWss, expectedGenesisHash: profile.genesisHash,
+      timeoutMs, lookup });
     return apiPromise;
   }
 
   return {
     sourceMode: 'live',
     async getSnapshot() {
-      snapshotCache ??= ensureApi().then(async conn => conn.genesisMismatch
-        ? { genesisMismatch: true, observedGenesisHash: conn.observedGenesisHash, expectedGenesisHash: conn.expectedGenesisHash }
-        : { genesisMismatch: false, ...(await readChainSnapshot(conn.api)) });
+      snapshotCache ??= ensureRpc().then(rpc => readPublicSnapshot(rpc, profile));
       return snapshotCache;
     },
-    async getFeeMultiplier(finalizedNumber) {
-      feeCache ??= ensureApi().then(conn => sampleFeeMultiplier(conn.api, finalizedNumber));
+    async compareRpc(url) {
+      const primary = await this.getSnapshot();
+      if (primary.genesisMismatch) return { status: 'unavailable', authenticatedFinality: false };
+      const peer = await openRpc(url, { timeoutMs, lookup });
+      try {
+        return await comparePublicFinality(await ensureRpc(), peer, primary, profile);
+      } finally {
+        await peer.disconnect();
+      }
+    },
+    async getDeepSnapshot() {
+      deepCache ??= this.getSnapshot().then(async snap => {
+        if (snap.genesisMismatch) throw new TransportReadError('RPC genesis mismatch', 'GENESIS_MISMATCH');
+        const { api } = await ensureApi();
+        if (!api) throw new TransportReadError('Metadata connection genesis mismatch', 'GENESIS_MISMATCH');
+        const at = await api.at(snap.finalizedHash);
+        if (at.runtimeVersion.specVersion.toNumber() !== snap.specVersion) {
+          throw new TransportReadError('Finalized runtime and metadata disagree', 'RUNTIME_MISMATCH');
+        }
+        const cc = at.consts?.computeChannel;
+        return { ...snap, at, basePerTurn: cc?.basePerTurn ? big(cc.basePerTurn) : null,
+          maxSettlementTurns: cc?.maxSettlementTurns?.toNumber() ?? null };
+      });
+      return deepCache;
+    },
+    async getFeeMultiplier() {
+      feeCache ??= this.getSnapshot().then(async snap => {
+        if (snap.genesisMismatch) return { samples: [], min: null, median: null, max: null };
+        return readPublicFees(await ensureRpc(), snap.finalizedNumber, snap.finalizedHash);
+      });
       return feeCache;
     },
-    async getFeeQuote(kind, channelId) {
+    async getFeeQuote(kind, channelId, openCall = null) {
+      const snap = await this.getDeepSnapshot();
       const { api } = await ensureApi();
-      const snap = await this.getSnapshot();
       const method = snap.at.call?.transactionPaymentCallApi?.queryCallInfo;
       if (!method || Number(api.runtimeVersion.specVersion.toString()) !== snap.specVersion) return null;
-      const tx = kind === 'timeout'
+      const tx = kind === 'open' && openCall
+        ? api.tx.computeChannel[openCall[0]](...openCall[1])
+        : kind === 'timeout'
         ? api.tx.computeChannel.timeout(channelId)
         : kind === 'finalize'
           ? api.tx.computeChannel.finalize(channelId)
@@ -393,39 +369,59 @@ export function createLiveProvider({
       return big((await method(call, call.encodedLength + 110)).partialFee);
     },
     async getWalletState(address) {
-      const snap = await this.getSnapshot();
-      if (snap.genesisMismatch || !snap.at) return null;
+      const snap = await this.getDeepSnapshot();
       return readWalletState(snap.at, address, profile.voucherAssets?.agent ?? null);
     },
     async getChannelState(channelId) {
-      const snap = await this.getSnapshot();
-      if (snap.genesisMismatch || !snap.at) return null;
+      const snap = await this.getDeepSnapshot();
       return readChannelState(snap.at, channelId);
     },
     async getOfferFeeProfile(sdk) {
-      profileCache ??= this.getSnapshot().then(snapshot => sdk.newSessionOfferFeeProfile(snapshot.at));
+      profileCache ??= this.getDeepSnapshot().then(snapshot => sdk.newSessionOfferFeeProfile(snapshot.at));
       return profileCache;
     },
     async isOfferNonceUnused(miner, nonce) {
-      const snapshot = await this.getSnapshot();
+      const snapshot = await this.getDeepSnapshot();
       const read = snapshot.at.query.computeChannel?.usedOfferNonces;
       return read ? (await read(miner, nonce)).isSome === false : null;
     },
     async getMinerInfo(miner, sdk) {
-      const { at, finalizedNumber } = await this.getSnapshot();
-      const calibration = at.query.hwCalibration;
-      const lease = at.consts.hwCalibration?.calibrationLeaseBlocks;
-      if (!calibration?.benchmarkBurstCaps || !lease) return null;
-      const [accepted, recoveryPending] = await Promise.all([
-        calibration.benchmarkBurstCaps(miner), sdk.hasPendingCalibrationRecovery(calibration, miner),
+      const { at, finalizedNumber } = await this.getDeepSnapshot();
+      const [registration, calibration] = await Promise.allSettled([
+        (async () => {
+          const get = at.query.minerStaking?.miners;
+          if (!get) return null;
+          const row = await get(miner);
+          if (row.isNone) return { registered: false, active: false };
+          const value = row.unwrap();
+          return { registered: true, active: value.isActive?.isTrue ?? null,
+            selfStakeRaw: value.selfStake?.toString() ?? null,
+            delegatedStakeRaw: value.delegatedStake?.toString() ?? null,
+            registeredAt: value.registeredAt?.toString() ?? null };
+        })(),
+        (async () => {
+          const pallet = at.query.hwCalibration;
+          const lease = at.consts.hwCalibration?.calibrationLeaseBlocks;
+          if (!pallet?.benchmarkBurstCaps || !lease) return null;
+          const [accepted, recoveryPending] = await Promise.all([
+            pallet.benchmarkBurstCaps(miner), sdk.hasPendingCalibrationRecovery(pallet, miner),
+          ]);
+          const expires = accepted.isSome ? big(accepted.unwrap().acceptedAt) + big(lease) : null;
+          return { current: !recoveryPending && expires !== null && finalizedNumber < expires,
+            recoveryPending, expiresAtBlock: expires?.toString() ?? null };
+        })(),
       ]);
-      const expires = accepted.isSome ? big(accepted.unwrap().acceptedAt) + big(lease) : null;
-      return { current: !recoveryPending && expires !== null && finalizedNumber < expires,
-        recoveryPending, expiresAtBlock: expires?.toString() ?? null };
+      return { evidenceBasis: 'rpc_observation',
+        ...(registration.status === 'fulfilled' ? registration.value : null),
+        calibration: calibration.status === 'fulfilled' ? calibration.value : null,
+        blacklisted: null };
+    },
+    async getExistentialDeposit() {
+      const { at } = await this.getDeepSnapshot();
+      return at.consts.balances?.existentialDeposit ? big(at.consts.balances.existentialDeposit) : null;
     },
     async getModelInfo(modelHashHex) {
-      const snap = await this.getSnapshot();
-      if (snap.genesisMismatch || !snap.at) return null;
+      const snap = await this.getDeepSnapshot();
       return readModelMarketInfo(snap.at, modelHashHex);
     },
     async getBlockEvidence(height) {
@@ -438,6 +434,7 @@ export function createLiveProvider({
       return safeFetchJson(url, { timeoutMs, fetcher, lookup, ...opts });
     },
     async close() {
+      if (rpcPromise) await rpcPromise.then(rpc => rpc.disconnect()).catch(() => {});
       if (apiPromise) {
         const conn = await apiPromise.catch(() => null);
         if (conn?.api) await conn.api.disconnect().catch(() => {});
@@ -456,6 +453,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
   return {
     sourceMode: 'fixture',
     async getSnapshot() {
+      if (chain.rpcUnavailable) throw new Error('Fixture RPC unavailable');
       if (genesisMismatch) {
         return {
           genesisMismatch: true,
@@ -470,7 +468,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         finalizedHash: chain.finalizedHash ?? '0x' + '00'.repeat(32),
         finalizedNumber: parseBigIntField(chain.finalizedNumber, 0n),
         bestNumber: parseBigIntField(chain.bestNumber ?? chain.finalizedNumber, 0n),
-        timestampMs: chain.timestampMs ?? (fixture.checkedAt ? Date.parse(fixture.checkedAt) : Date.now()),
+        timestampMs: chain.timestampMs ?? (fixture.checkedAt ? Date.parse(fixture.checkedAt) : null),
         specName: chain.specName ?? profile?.runtimeSpecName ?? 'flop-testnet',
         specVersion: Number(chain.specVersion ?? 1014042),
         transactionVersion: Number(chain.transactionVersion ?? 2),
@@ -480,6 +478,13 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         basePerTurn: parseBigIntField(chain.basePerTurn, 1n),
         maxSettlementTurns: chain.maxSettlementTurns ?? 8,
       };
+    },
+    async compareRpc(url) {
+      return fixture.rpcPeers?.[url] ?? { status: 'unavailable', authenticatedFinality: false };
+    },
+    async getDeepSnapshot() {
+      if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
+      return this.getSnapshot();
     },
     async getFeeMultiplier() {
       const fm = fixture.feeMultiplier;
@@ -501,6 +506,9 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         median,
         max: parseBigIntField(fm.max, median),
       };
+    },
+    async getExistentialDeposit() {
+      return chain.existentialDepositRaw == null ? null : BigInt(chain.existentialDepositRaw);
     },
     async getFeeQuote(kind) {
       return fixture.feeQuoteRaw?.[kind] == null ? null : BigInt(fixture.feeQuoteRaw[kind]);
@@ -593,6 +601,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         latencyMs: hit.latencyMs ?? 5,
         headers: hit.headers ?? {},
         data: hit.data ?? null,
+        tls: hit.tls ?? null,
         rawText: hit.rawText ?? (hit.data ? JSON.stringify(hit.data) : ''),
       };
     },

@@ -38,7 +38,7 @@ export async function checkWallet({ provider, profile, address }) {
   if (!wallet.accountExists) {
     add('WALLET_UNFUNDED', 'wallet', 'warn', 'No funded account at the finalized block',
       'An absent account does not establish its history or faucet eligibility.', data.wallet,
-      ['Check public faucet status with flop-doctor faucet.']);
+      ['Check public faucet status with flop-inspect faucet.']);
   } else {
     add('WALLET_BALANCE_OK', 'wallet', 'ok', 'Finalized wallet balance and nonce read', 'See the estimated spendable balance and its basis.', data.wallet);
   }
@@ -98,7 +98,7 @@ export async function checkWallet({ provider, profile, address }) {
   if (stuck.length) {
     add('WALLET_HAS_STUCK_CHANNELS', 'wallet', 'fail', 'Verified channel(s) past a recovery deadline',
       'Escrow remains in finalized Open or Settling channels.', { channels: stuck },
-      [`Inspect with flop-doctor channel ${sanitizeText(stuck[0].channelId)} for channel state and the recovery fee estimate.`]);
+      [`Inspect with flop-inspect channel ${sanitizeText(stuck[0].channelId)} for channel state and the recovery fee estimate.`]);
   }
   return result;
 }
