@@ -26,14 +26,16 @@ test('shareable reports keep estimate status and census aggregates but not chann
   const out = redactReport(report({
     preflight: { mode: 'estimate', status: 'estimated', feeCongestion: 'high', cheapestTotalKind: 'upper_bound',
       chainBlocked: false, address: null, candidates: [{ miner: '5EB8LxedQnjXWYWqFdpnpZPHXvZUAQsTeWW1oT1ngrwE5mYj' }] },
-    escrowCensus: { finalizedBlock: '763267', lockedEscrowFlop: '59134.5', recoverableNowCount: 11381,
-      recoverableNowEscrowFlop: '71573.25', recoverableDistinctAgents: 40, maxBlocksOverdue: '120000',
+    escrowCensus: { finalizedBlock: '763267', totalsBasis: 'observed_lower_bound', lockedEscrowFlop: '59134.5',
+      recoverableNowCount: 11381, recoverableNowEscrowFlop: '71573.25', recoverableDistinctAgents: 40, maxBlocksOverdue: '120000',
       finalizedHash: '0x' + 'ef'.repeat(32), largestRecoverable: [{ channelId: '0x' + 'ab'.repeat(32) }] },
   }));
   assert.deepEqual(out.data.preflight, { chainBlocked: false, mode: 'estimate', status: 'estimated',
     feeCongestion: 'high', cheapestTotalKind: 'upper_bound' });
-  assert.deepEqual(out.data.escrowCensus, { finalizedBlock: '763267', lockedEscrowFlop: '59134.5',
+  assert.deepEqual(out.data.escrowCensus, { finalizedBlock: '763267', totalsBasis: 'observed_lower_bound', lockedEscrowFlop: '59134.5',
     recoverableNowCount: 11381, recoverableNowEscrowFlop: '71573.25', recoverableDistinctAgents: 40, maxBlocksOverdue: '120000' });
-  const bad = redactReport(report({ preflight: { mode: 'wallet<x>', status: 'ok' } }));
+  const bad = redactReport(report({ preflight: { mode: 'wallet<x>', status: 'ok' },
+    escrowCensus: { totalsBasis: 'network_total' } }));
   assert.equal(bad.data.preflight, undefined);
+  assert.equal(bad.data.escrowCensus, undefined);
 });

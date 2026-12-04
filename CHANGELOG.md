@@ -1,13 +1,13 @@
 # Changelog
 
-## 0.4.0 · Unreleased
+## 0.4.0 · 2026-12-04
 
 0.3.1 was never released. Its fixes ship here together with the following changes.
 
 New commands:
 
 - `estimate` prices one session turn without a wallet. `preflight` uses the same estimate and adds wallet affordability. Each total is labeled `upper_bound`, `lower_bound` or `unknown`, and `data.preflight.mode` is `estimate` or `wallet`.
-- `escrow` takes a census of ComputeChannel escrow at one finalized block: locked funds, channels past a recovery deadline, the recovery call for each and the escrow it would release. `--max-records` bounds the read (default 10,000, max 50,000). `coverage.complete` says whether every record was read. A partial census reports lower bounds and a separately labeled estimate from the uniform key-hash share covered. New codes are `ESCROW_CENSUS_COMPLETE`, `ESCROW_CENSUS_PARTIAL`, `ESCROW_STUCK_RECOVERABLE` and `ESCROW_STATE_UNRECOGNIZED`.
+- `escrow` takes a census of ComputeChannel escrow at one finalized block: locked funds, channels past a recovery deadline, the recovery call for each and the escrow it would release. `--max-records` bounds the read (default 10,000, max 50,000). `coverage.complete` says whether every record was read. `totalsBasis` is `observed_complete` or `observed_lower_bound`: every count and sum is an observation at that block. Only `extrapolation` (`kind: estimate`) scales a partial census to the network from the uniform key-hash share covered, and the finding summary labels it as a statistical estimate, not an observation. Shareable reports keep `totalsBasis` next to the census aggregates. New codes are `ESCROW_CENSUS_COMPLETE`, `ESCROW_CENSUS_PARTIAL`, `ESCROW_STUCK_RECOVERABLE` and `ESCROW_STATE_UNRECOGNIZED`.
 
 Security:
 
@@ -44,6 +44,7 @@ Other changes:
 - Added `scripts/capture-rpc.mjs` and a recorded capture of public Testnet RPC and HTTPS responses. Tests now run the real decoders, transport, offer ranking, estimate and census against it and fail on any unrecorded request.
 - Shareable reports keep `channel.onChainState`, `terminalProof.outcome`, `voucherCampaign.status` and the preflight mode, status and congestion as fixed values, plus census aggregates.
 - Restored the standard MIT license text and moved attribution to `NOTICE`.
+- The scheduled public RPC compatibility check now also runs `estimate` and `escrow` on Testnet and Devnet, with the default offer bounds and a 500-record census.
 
 ## 0.3.0 · 2026-12-04
 

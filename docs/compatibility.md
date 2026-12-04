@@ -29,6 +29,6 @@ Recovery deadlines follow the official SDK's own recovery path (`@flop-labs/sdk`
 
 ## Release verification
 
-Run `npm ci --ignore-scripts`, `npm test` and `npm run test:package`. The pack smoke test installs the candidate into a temporary standalone project and checks the CLI. Run `npm run test:live -- testnet` and `npm run test:live -- devnet` for public compatibility. Both use a synthetic public address and zero channel ID. The gateway and indexer are checked independently. They require read access to the public sources and can report upstream failures separately from runtime qualification.
+Run `npm ci --ignore-scripts`, `npm test` and `npm run test:package`. The pack smoke test installs the candidate into a temporary standalone project and checks the CLI. Run `npm run test:live -- testnet` and `npm run test:live -- devnet` for public compatibility. Both use a synthetic public address and zero channel ID. They also run `estimate` without a wallet and an `escrow` census bounded to 500 records (`--max-records 500`). The gateway and indexer are checked independently. They require read access to the public sources and can report upstream failures separately from runtime qualification.
 
 Review the packed file list with `npm pack --dry-run --ignore-scripts`. The GitHub Actions workflows test the package on supported Node versions and run the public checks independently of pull requests.

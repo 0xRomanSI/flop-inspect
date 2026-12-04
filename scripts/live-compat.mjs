@@ -52,6 +52,58 @@ if (network === 'testnet') {
   assert.equal(report.data.offersSummary?.failedPages, 0, 'Could not inspect official Testnet mailbox');
   assert.ok(report.data.offers.every(offer => offer.signatureVerified), 'Unverified offer in live results');
 }
-console.log(`${network}: finalized runtime ${report.data.runtime.specVersion}, fee, faucet, wallet, campaign and channel reads passed`);
+
+// estimate and escrow run with conservative bounds: default offer scan limits and a 500-record census
+// (two 250-record pages plus one completeness read). Both stay keyless and wallet-free.
+function runCommand(args, timeout) {
+  const result = spawnSync(process.execPath, [entry, ...args, '--network', network, '--output', 'agent'],
+    { encoding: 'utf8', timeout });
+  assert.ifError(result.error);
+  assert.ok(result.stdout, `${args[0]} did not return a report`);
+  const parsed = JSON.parse(result.stdout);
+  assert.ok([0, 1].includes(result.status), JSON.stringify(parsed.errors));
+  assert.equal(parsed.schema, 'flop-inspect/v1');
+  assert.equal(parsed.command, args[0]);
+  assert.equal(parsed.sourceMode, 'live');
+  assert.equal(parsed.readOnly, true);
+  assert.equal(parsed.keyless, true);
+  assert.ok(!parsed.errors.some(e => e.fatal), JSON.stringify(parsed.errors));
+  return parsed;
+}
+
+const estimate = runCommand(['estimate', '--timeout', '12000'], 90_000);
+const pre = estimate.data.preflight;
+assert.equal(pre?.mode, 'estimate');
+assert.equal(pre.address, null);
+assert.equal(pre.spendableRaw, null, 'estimate must not read a wallet');
+assert.ok(['blocked', 'estimated', 'inconclusive'].includes(pre.status), `Unexpected estimate status ${pre.status}`);
+assert.ok(pre.cheapestTotalKind === null || ['upper_bound', 'lower_bound'].includes(pre.cheapestTotalKind));
+assert.ok(pre.candidates.length <= 12, 'More than 12 estimate candidates');
+assert.ok(pre.candidates.every(row => ['upper_bound', 'lower_bound', 'unknown'].includes(row.totalKind)));
+assert.ok(estimate.findings.some(f => f.code.startsWith('PREFLIGHT_')), 'No estimate finding');
+
+const maxRecords = 500;
+const escrow = runCommand(['escrow', '--max-records', String(maxRecords), '--timeout', '20000'], 120_000);
+const census = escrow.data.escrowCensus;
+assert.equal(census?.evidenceBasis, 'rpc_observation');
+assert.match(census.finalizedBlock, /^\d+$/);
+assert.ok(census.coverage.recordsScanned <= maxRecords, 'Census read past --max-records');
+assert.equal(census.totalsBasis, census.coverage.complete ? 'observed_complete' : 'observed_lower_bound');
+assert.match(census.lockedEscrowRaw, /^\d+$/);
+assert.ok(BigInt(census.recoverableNowEscrowRaw) <= BigInt(census.lockedEscrowRaw), 'Recoverable exceeds locked escrow');
+if (census.coverage.complete) {
+  assert.equal(census.extrapolation, null, 'A complete census must not extrapolate');
+  assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
+} else {
+  assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_PARTIAL'));
+  if (census.extrapolation) {
+    assert.equal(census.extrapolation.kind, 'estimate');
+    assert.ok(census.extrapolation.keySpaceCovered > 0 && census.extrapolation.keySpaceCovered < 1);
+  }
+}
+assert.ok(!escrow.findings.some(f => f.code === 'ESCROW_STATE_UNRECOGNIZED'), 'Unknown ComputeChannel state in live data');
+
+console.log(`${network}: finalized runtime ${report.data.runtime.specVersion}, fee, faucet, wallet, campaign, channel, estimate and escrow reads passed`);
+console.log(`Estimate: ${pre.status}${pre.cheapestTotalKind ? ` (${pre.cheapestTotalKind})` : ''}. Escrow census: ${census.coverage.recordsScanned} records at block ${census.finalizedBlock}, ${census.totalsBasis}.`);
 console.log(`Operational findings: ${report.findings.filter(f => f.severity === 'fail' || f.severity === 'warn')
   .map(f => f.code).join(', ') || 'none'}`);
