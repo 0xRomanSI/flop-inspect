@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.0 · 2026-12-05
+
+An evidence-first reliability release. It corrects the nine findings of an independent review of v0.4.1 (four high, five medium). Where a feature's guarantee did not hold, it is removed rather than repaired. Reports carry `dataContract: 2`. Several machine-readable fields change; see the [migration guide](docs/migration.md#from-v04x-to-v050).
+
+Escrow census (high):
+
+- Removed the network-wide `estimates` (Horvitz-Thompson totals, standard errors, the one-sided 95% lower bound and the two-sided interval). A single hash-derived rotation of a fixed key set reads one contiguous window, so records are not independently sampled. On 1,000 evenly spaced keys with 500 FLOP in the first half, the v0.4.1 "95%" lower bound covered 525 of 1,000 windows and the interval 54 of 513 where issued. With one 1,000,000 FLOP record among 999 of 1 FLOP, the skewness gate issued intervals exactly when the large record was missed, and none covered. Both counterexamples are reproduced in `test/census-counterexamples.test.mjs` against a frozen copy of the old estimator.
+- The census reports observations only: `scope` (`complete_enumeration` or `bounded_partial_enumeration`), `totalsBasis` (`observed_complete` or `observed_partial`), `coverage.method: deterministic_bounded_enumeration` and, for a partial scan, `observedFloor`, a deterministic lower floor that is not a confidence bound.
+- An unavailable, truncated or failed gating map no longer turns a disputed record into a full refund. The census reads the missing gate entries by channel ID at the same block (at most 5,000 held records), and a record whose gate still cannot be read is `gates_unverified`. New findings `ESCROW_GATES_READ_PER_ID` and `ESCROW_STATE_CONTRADICTORY`. `ESCROW_ACTIONABLE_PAST_DEADLINE` becomes `ESCROW_PAST_DEADLINE_CONDITION` with origin `unknown`.
+
+Channel and wallet (high):
+
+- `channel`, `wallet` and `escrow` share one classifier (`src/channel-classify.mjs`). `channel` and `wallet` now read the dispute, escalation, forward, tariff and extension gates at the record's finalized block. A Settling channel with an open dispute is reported as `CHANNEL_DISPUTED`, never as finalize-eligible. An unread gate gives `CHANNEL_RECOVERY_UNVERIFIED` or `WALLET_CHANNEL_ELIGIBILITY_UNVERIFIED`.
+- Finalize eligibility starts at `finalized >= challengeEnd`, as in the SDK's warm-pool `oldChannelAction`. v0.4.1 waited one block longer in `channel`.
+- A met deadline condition is labeled as such and carries `authorization: none`. No call is dry-run or submitted.
+
+Terminal events (high):
+
+- `Settled` carries no refund field. Its refund is now `null` with `refundAmountBasis: not_in_event`; v0.4.1 reported an event-confirmed zero.
+
+Settlement accounting (medium):
+
+- The posted `SettlementTariffPay` is reported as a gross tariff (`tariffKind: gross_posted_tariff`) and the remainder as gross unused escrow (`gross_before_refund_penalty`). The audit earmark, refund penalty and net miner payment are not computed. A tariff above the escrow is `settling_state_contradictory` and is no longer capped.
+- The methodology states that the conservation counters are a different quantity and that a difference from a census is not evidence of a chain defect.
+
+Census block (medium):
+
+- A pinned-header read that times out or fails is a failed read (exit 3). Only a definitive `null` header is `BLOCK_UNKNOWN`. Historical-state detection matches only the node's own error message, never a transport error.
+
+Offers, estimate and preflight (medium):
+
+- Admission compares each signed offer's model hash and precision with the trusted catalog identity, as the official client does (`OFFER_PRECISION_MISMATCH`), and requires the runtime spec in the SDK allowlist and the profile's transaction version (`OFFER_RUNTIME_UNSUPPORTED`). An unsupported runtime blocks preflight with `runtime_unsupported_by_sdk`.
+- The SDK tariff bound is scoped to its reference request: `tariff.kind: envelope_bound` with `tariff.envelope`. Equal-length content can serialize larger through JSON escaping. Totals are `scenario_estimate` or `unknown`, escrow and opening fee are reported separately, and preflight statuses are `scenario_estimated` and `scenario_within_wallet`. Every preflight carries `spendAuthorization: none`. Shortfalls state whether they are against the signed minimum or the modeled scenario.
+- Every requested offer page is tracked. A failed interior page is counted in `failedPages` and makes the scan incomplete. The eight-page budget is global across feeds and models; skipped combinations are reported (`OFFER_SCAN_BUDGET_EXHAUSTED`).
+
+Documentation, positioning and privacy:
+
+- Removed the "What only FLOP Inspect does" section and the redaction distinction from FLOP Doctor. The comparison credits FLOP Doctor, FLOP Watch, FLOP Lens and the official CLI's precision and signature checks.
+- Stale-head findings have origin `unknown`, since a local clock error looks the same.
+- The docs state that the closing-block search is verified on the captured runtime only, and that redaction is not anonymity: small censuses and single channels can reveal individual values.
+- The replay capture was re-recorded from public Testnet at finalized block 774120 (runtime 1014047). The 500-record census at block 770000 reproduces unchanged: 122 held records, 796409935368423034260 planck.
+
+The tool remains read-only and keyless.
+
 ## 0.4.1 · 2026-12-04
 
 A corrective release that resolves the findings of an external review of v0.4.0. Where a recommendation was not adopted as suggested, the reason is given below.

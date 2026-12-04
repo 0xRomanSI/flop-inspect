@@ -3,6 +3,7 @@
 
 import { finding, transportFailure } from '../model.mjs';
 import { extractTerminalProof } from '../chain.mjs';
+import { classifyChannel } from '../channel-classify.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
 
 const ACTIVE_STATES = ['Open', 'Settling', 'PendingAck'];
@@ -60,8 +61,11 @@ export async function checkChannel({
   }
 
   let ch;
+  let gates = {};
   try {
-    ch = await provider.getChannelState(channelId);
+    const read = await provider.getChannelEvidence(channelId);
+    ch = read.channel;
+    gates = read.gates ?? {};
   } catch {
     errors.push({ source: 'rpc', fatal: true, message: 'Finalized ComputeChannel storage could not be read.' });
     return { findings, data, errors };
@@ -96,80 +100,8 @@ export async function checkChannel({
       evidence: data.channel,
       recommendations: ['Check `flop-inspect runtime` and update FLOP Inspect if a newer release supports this runtime.'],
     });
-  } else if (ch.state === 'Open') {
-    const deadline = ch.openedAt + ch.maxDuration;
-    data.channel.deadlineBlock = deadline.toString();
-    if (finalized > deadline) {
-      await addQuote('timeout');
-      push({
-        code: 'CHANNEL_STUCK_TIMEOUT_ELIGIBLE', severity: 'fail', confidence: 'confirmed',
-        title: 'Channel is stuck Open past maxDuration and eligible for timeout refund',
-        summary: `Channel holds ${formatFlop(ch.escrow, 4)} FLOP escrow and passed its deadline block ${deadline} (${finalized - deadline} blocks ago).`,
-        evidence: data.channel,
-        recommendations: [
-          'Verify the fee allowance and review the official operator recovery procedure for computeChannel.timeout.',
-          'A timeout refund returns escrow. The recovery transaction has a separate fee.',
-        ],
-      });
-    } else {
-      push({
-        code: 'CHANNEL_OPEN_ACTIVE', severity: 'info', confidence: 'confirmed',
-        title: 'Channel is currently Open within maxDuration',
-        summary: `Channel locks ${formatFlop(ch.escrow, 4)} FLOP through deadline block ${deadline}.`,
-        evidence: data.channel,
-        recommendations: [
-          `If the miner failed to deliver a turn, recheck at finalized block ${deadline + 1n} or later (${deadline + 1n - finalized} blocks from this snapshot).`,
-        ],
-      });
-    }
-  } else if (ch.state === 'Settling') {
-    if (ch.challengeEnd !== null && finalized > ch.challengeEnd) {
-      await addQuote('finalize');
-      push({
-        code: 'CHANNEL_SETTLING_FINALIZE_ELIGIBLE', severity: 'warn', confidence: 'confirmed',
-        title: 'Unilateral settlement challenge window ended; ready to finalize',
-        summary: `Channel passed challengeEnd block ${ch.challengeEnd} and can now be finalized on-chain.`,
-        evidence: data.channel,
-        recommendations: ['Verify the current fee and review the official computeChannel.finalize recovery procedure.'],
-      });
-    } else {
-      const remaining = ch.challengeEnd !== null ? ch.challengeEnd + 1n - finalized : null;
-      push({
-        code: 'CHANNEL_SETTLING_CHALLENGE', severity: 'info', confidence: 'confirmed',
-        title: 'Channel is in unilateral settlement challenge period',
-        summary: `Channel is Settling until block ${ch.challengeEnd}${remaining !== null ? ` (${remaining} blocks remaining)` : ''}.`,
-        evidence: data.channel,
-        recommendations: ['Recheck finalized state after the challenge window.'],
-      });
-    }
-  } else if (ch.state === 'PendingAck') {
-    // Same rule as the official SDK recovery path (@flop-labs/sdk 0.15.0, compute-channel/direct-session):
-    // expire_force_open only once the finalized block is past ackDeadline. The yellowpaper rejects the
-    // call "still within ack window". The pallet source is not public, so the exact comparison at the
-    // deadline block itself is not observed; this rule never reports a channel expirable too early.
-    data.channel.expiryRule = 'finalized > ackDeadline (official SDK rule)';
-    if (ch.ackDeadline !== null && finalized > ch.ackDeadline) {
-      await addQuote('expire_force_open');
-      push({
-        code: 'CHANNEL_FORCE_OPEN_EXPIRABLE', severity: 'fail', confidence: 'confirmed',
-        title: 'Force-opened channel was never acknowledged; escrow is locked until expire_force_open',
-        summary: `Channel holds ${formatFlop(ch.escrow, 4)} FLOP escrow. Its ackDeadline block ${ch.ackDeadline} passed ${finalized - ch.ackDeadline} blocks ago.`,
-        evidence: data.channel,
-        recommendations: [
-          'Anyone can call computeChannel.expire_force_open for this channel. Verify the fee and review the official recovery procedure first.',
-          'Expiry refunds the escrow to the agent. The recovery transaction has a separate fee.',
-        ],
-      });
-    } else {
-      const remaining = ch.ackDeadline !== null ? ch.ackDeadline + 1n - finalized : null;
-      push({
-        code: 'CHANNEL_FORCE_OPEN_PENDING', severity: 'info', confidence: 'confirmed',
-        title: 'Force-opened channel is waiting for the miner to acknowledge',
-        summary: `Channel locks ${formatFlop(ch.escrow, 4)} FLOP until the miner acknowledges or ackDeadline block ${ch.ackDeadline} passes${remaining !== null ? ` (${remaining} blocks from this snapshot)` : ''}.`,
-        evidence: data.channel,
-        recommendations: [`If the miner does not acknowledge, recheck at finalized block ${ch.ackDeadline + 1n} or later.`],
-      });
-    }
+  } else if (ACTIVE_STATES.includes(ch.state)) {
+    await reportActive(classifyChannel(ch, finalized, gates));
   }
 
   // Find the closing block: a user-supplied block, then the storage search, then the explorer hint.
@@ -260,6 +192,109 @@ export async function checkChannel({
   }
   return { findings, data, errors };
 
+  async function reportActive(c) {
+    const escrow = formatFlop(ch.escrow, 4);
+    const deadline = c.deadline;
+    data.channel.classification = {
+      class: c.cls, bucket: c.bucket, deadlineBlock: text(deadline), deadlineRule: c.deadlineRule,
+      deadlineRuleSource: c.deadlineRuleSource, deadlineConditionMet: c.deadlineConditionMet,
+      recoveryCall: c.recoveryCall, gateStatus: c.gateStatus, unverifiedGates: c.unverifiedGates,
+      provisionalClass: c.provisionalClass, gatesBlock: finalized.toString(),
+      // A deadline condition is evaluated from finalized storage. It never authorizes a transaction.
+      authorization: 'none',
+      ...(c.tariffGross !== undefined ? { tariffGrossRaw: c.tariffGross.toString(), tariffGrossFlop: formatFlop(c.tariffGross, 6),
+        tariffKind: 'gross_posted_tariff' } : {}),
+      ...(c.unusedEscrowGross !== undefined ? { unusedEscrowGrossRaw: c.unusedEscrowGross.toString(), unusedEscrowGrossFlop: formatFlop(c.unusedEscrowGross, 6),
+        unusedEscrowKind: 'gross_before_refund_penalty' } : {}),
+    };
+    if (ch.state === 'Open') data.channel.deadlineBlock = text(ch.openedAt + ch.maxDuration);
+    if (ch.state === 'PendingAck') data.channel.expiryRule = 'finalized > ackDeadline (official SDK rule)';
+    if (ch.state === 'Settling') data.channel.finalizeRule = 'finalized >= challengeEnd (official SDK rule)';
+    const evidence = data.channel;
+    const notAuthorization = 'A met deadline condition is not an authorization: no call was dry-run and other pallet guards can still reject it.';
+    const remaining = deadline !== null && finalized <= deadline ? deadline + 1n - finalized : null;
+    switch (c.cls) {
+      case 'open_active':
+        return push({ code: 'CHANNEL_OPEN_ACTIVE', severity: 'info', confidence: 'confirmed',
+          title: 'Channel is currently Open within maxDuration',
+          summary: `Channel locks ${escrow} FLOP through deadline block ${deadline}. No dispute or escalation is recorded.`, evidence,
+          recommendations: [`If the miner failed to deliver a turn, recheck at finalized block ${deadline + 1n} or later (${remaining} blocks from this snapshot).`] });
+      case 'open_timeout_eligible':
+        await addQuote('timeout');
+        return push({ code: 'CHANNEL_STUCK_TIMEOUT_ELIGIBLE', severity: 'fail', confidence: 'confirmed',
+          title: 'Channel is stuck Open past maxDuration; the timeout deadline condition holds',
+          summary: `Channel holds ${escrow} FLOP escrow and passed its deadline block ${deadline} (${finalized - deadline} blocks ago), with no dispute, escalation or forward position recorded. ${notAuthorization}`,
+          evidence, recommendations: [
+            'Verify the fee allowance and review the official operator recovery procedure for computeChannel.timeout.',
+            'A timeout refund returns escrow. The recovery transaction has a separate fee.',
+          ] });
+      case 'open_forward':
+        return push({ code: 'CHANNEL_FORWARD_PATH_UNVERIFIED', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Forward channel: its settlement path is not evaluated',
+          summary: `Channel holds ${escrow} FLOP under a ForwardPositions entry. FLOP Inspect does not evaluate forward deadlines, so no recovery path is asserted.`, evidence });
+      case 'pending_ack_waiting':
+        return push({ code: 'CHANNEL_FORCE_OPEN_PENDING', severity: 'info', confidence: 'confirmed',
+          title: 'Force-opened channel is waiting for the miner to acknowledge',
+          summary: `Channel locks ${escrow} FLOP until the miner acknowledges or ackDeadline block ${deadline} passes${remaining !== null ? ` (${remaining} blocks from this snapshot)` : ''}.`,
+          evidence, recommendations: [`If the miner does not acknowledge, recheck at finalized block ${deadline + 1n} or later.`] });
+      case 'pending_ack_expirable':
+        await addQuote('expire_force_open');
+        return push({ code: 'CHANNEL_FORCE_OPEN_EXPIRABLE', severity: 'fail', confidence: 'confirmed',
+          title: 'Force-opened channel was never acknowledged; the expire_force_open deadline condition holds',
+          summary: `Channel holds ${escrow} FLOP escrow. Its ackDeadline block ${deadline} passed ${finalized - deadline} blocks ago, with no dispute or escalation recorded. ${notAuthorization}`,
+          evidence, recommendations: [
+            'Anyone can call computeChannel.expire_force_open for this channel. Verify the fee and review the official recovery procedure first.',
+            'Expiry refunds the escrow to the agent. The recovery transaction has a separate fee.',
+          ] });
+      case 'settling_challenge':
+        return push({ code: 'CHANNEL_SETTLING_CHALLENGE', severity: 'info', confidence: 'confirmed',
+          title: 'Channel is in unilateral settlement challenge period',
+          summary: `Channel is Settling. finalize becomes admissible by its deadline condition at block ${deadline} (${deadline - finalized} blocks from this snapshot).`,
+          evidence, recommendations: ['Recheck finalized state after the challenge window.'] });
+      case 'settling_finalize_eligible':
+        await addQuote('finalize');
+        return push({ code: 'CHANNEL_SETTLING_FINALIZE_ELIGIBLE', severity: 'warn', confidence: 'confirmed',
+          title: 'Settlement challenge window closed; the finalize deadline condition holds',
+          summary: `Finalized block ${finalized} is at or past challengeEnd ${deadline}, with no dispute, escalation or window extension recorded. The posted tariff is ${formatFlop(c.tariffGross, 4)} FLOP gross, before the audit earmark; the agent side is at most ${formatFlop(c.unusedEscrowGross, 4)} FLOP before the refund penalty. ${notAuthorization}`,
+          evidence, recommendations: ['Verify the current fee and review the official computeChannel.finalize recovery procedure.'] });
+      case 'settling_tariff_unknown':
+        return push({ code: 'CHANNEL_SETTLEMENT_TARIFF_UNKNOWN', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Settlement window closed, but no posted tariff is recorded',
+          summary: 'No SettlementTariffPay entry exists. The runtime documents that a missing tariff can fail closed, so the split and the finalize outcome are unknown.', evidence });
+      case 'settling_window_extended':
+        return push({ code: 'CHANNEL_SETTLING_WINDOW_EXTENDED', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Settlement challenge window was extended',
+          summary: 'A degraded-DA extension is recorded, so the effective deadline is not verified and no finalize condition is asserted.', evidence });
+      case 'settling_state_contradictory':
+        return push({ code: 'CHANNEL_SETTLEMENT_STATE_CONTRADICTORY', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Posted settlement tariff exceeds the channel escrow',
+          summary: `SettlementTariffPay is ${formatFlop(c.tariffGross, 4)} FLOP against ${escrow} FLOP escrow. The protocol rejects such a claim, so the state is reported as unverified and is neither corrected nor capped.`, evidence });
+      case 'disputed_pending':
+      case 'disputed_timeout_resolvable':
+        return push({ code: 'CHANNEL_DISPUTED', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Channel has an open dispute; settlement and timeout paths are blocked',
+          summary: `A Disputes entry is recorded (awaiting the ${c.awaiting ?? 'unknown party'}, respondBy ${deadline}). ${c.deadlineConditionMet ? 'The response window has passed; resolve_timeout_dispute decides by the awaited party, and FLOP Inspect does not predict its outcome.' : 'The awaited party can still respond.'}`,
+          evidence });
+      case 'toploc_escalation_open':
+        return push({ code: 'CHANNEL_TOPLOC_ESCALATION_OPEN', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Settlement is frozen by an open TOPLOC escalation',
+          summary: `The escalation deadline is block ${deadline}. Settlement stays frozen until a verdict or the deadline passes.`, evidence });
+      case 'toploc_escalation_expirable':
+        return push({ code: 'CHANNEL_TOPLOC_ESCALATION_EXPIRABLE', severity: 'fail', confidence: 'confirmed',
+          title: 'TOPLOC escalation passed its deadline; the expire_toploc_escalation condition holds',
+          summary: `The escalation deadline block ${deadline} has passed, and every other gate was read. The runtime documents a full escrow refund to the agent on expiry. ${notAuthorization}`, evidence });
+      case 'gates_unverified':
+        return push({ code: 'CHANNEL_RECOVERY_UNVERIFIED', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
+          title: 'Recovery eligibility is unverified because a gate could not be read',
+          summary: `The ${c.unverifiedGates.join(', ')} read at block ${finalized} failed or is unavailable, so a dispute or escalation cannot be ruled out. Missing evidence is not treated as permission; the state alone would suggest ${c.provisionalClass}.`,
+          evidence, recommendations: ['Retry against an RPC that serves the ComputeChannel gating maps before any recovery decision.'] });
+      default:
+        return push({ code: 'CHANNEL_STATE_UNRECOGNIZED', severity: 'warn', confidence: 'confirmed', origin: 'compatibility',
+          title: 'Channel record is missing a field this version needs',
+          summary: `Finalized storage reports ${sanitizeText(ch.state, 40)} without the deadline this version reads.`, evidence });
+    }
+  }
+
   function reportOutcome(p, blockBasis) {
     data.terminalProof = {
       outcome: p.outcome,
@@ -280,9 +315,8 @@ export async function checkChannel({
       minerPaidFlop: p.minerPaid === null ? null : formatFlop(p.minerPaid, 18),
       burnedFlop: p.burned === null ? null : formatFlop(p.burned, 18),
       minerSlashedFlop: p.slashed === null || p.slashed === undefined ? null : formatFlop(p.slashed, 18),
-      // The fraud events do not carry the refunded amount; it is reported as unresolved, not as zero.
-      refundAmountBasis: p.refunded !== null ? 'event' : ['fraud_upheld', 'toploc_fraud_upheld'].includes(p.outcome)
-        ? 'not_in_event' : 'not_applicable',
+      // Settled and the fraud events carry no refund field; the refunded amount is null, never zero.
+      refundAmountBasis: p.refunded !== null ? 'event' : 'not_in_event',
       aggregateGn: p.aggregateGn?.toString() ?? null,
       cooperative: p.cooperative,
     };

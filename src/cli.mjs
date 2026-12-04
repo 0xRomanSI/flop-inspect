@@ -39,11 +39,11 @@ Commands:
   network     Check pinned genesis, finality lag, fee multiplier congestion, cutoff, and gateway
   faucet      Check faucet readiness (distinguishes sponsor exhaustion from agent lane)
   offers      Compare gateway catalog, sampled offers and verified chain checks
-  preflight   Estimate paid session opening affordability with public wallet and fee evidence
-  estimate    Estimate one-turn session cost from signed offers and the SDK tariff bound, no wallet needed
-  escrow      Census of finalized ComputeChannel escrow by release path, at the head or a pinned block (bounded)
+  preflight   Check a one-turn cost scenario against a wallet and budget (never a spend authorization)
+  estimate    One-turn cost scenario from signed offers and the SDK envelope bound, no wallet needed
+  escrow      Observed ComputeChannel escrow by release path at one finalized block (bounded, no extrapolation)
   wallet      Inspect finalized balance, nonce, voucher holdings and available channel hints
-  channel     Inspect ComputeChannel state, recovery eligibility, and the located closing event
+  channel     Inspect ComputeChannel state, gates, deadline conditions, and the located closing event
   runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
   diagnose    Classify FLOP error messages, HTTP 402/503 payloads, or AggregateError JSON offline
   receipt     Verify an offline cooperative receipt signature with a supplied agent public key
@@ -70,8 +70,8 @@ Command-specific options:
   --address <ss58>             Public wallet address (required by preflight)
   --budget <flop>              Session budget in FLOP (required by preflight, optional for estimate)
   --model <slug|hash>          Filter by gateway model slug substring or exact model hash
-  --prompt-bytes <n>           Estimated prompt size in bytes (default: 1024)
-  --max-tokens <n>             Estimated output tokens (default: 640)
+  --prompt-bytes <n>           Reference request content in ASCII bytes (default: 1024)
+  --max-tokens <n>             Reference request output token limit (default: 640)
   --indexer <https-origin>     Select a public offer feed (up to 3)
   --probe-miners               Perform bounded read-only GET /health probes on top safe miner endpoints
   --channel <0x...>            Channel ID to include in 'check'
@@ -384,7 +384,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
         networkCheck({ light: true, includeServices: false }), offerCheck({ quoteOpen: true }),
       ]);
       const preflight = await assessPreflight({ provider, address: command === 'preflight' ? address : null,
-        offers: offers.data.offers, budgetFlop: flags.budget ?? null, networkFindings: network.findings });
+        offers: offers.data.offers, budgetFlop: flags.budget ?? null, networkFindings: network.findings,
+        runtimeGate: offers.data.offersSummary?.runtimeGate ?? null });
       result = mergeCheckOutputs([network, offers, preflight]);
     } else if (command === 'check') {
       const checks = [['network', () => networkCheck()], ['faucet', faucetCheck],

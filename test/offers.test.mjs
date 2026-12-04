@@ -15,8 +15,10 @@ test('escrow uses the offer minimum and the SDK tariff bound without multiplying
     .http['https://gateway.testnet.flop.network/v1/models'].data.data[0];
   const tariff = sdkTurnTariff({ pricing, entry, miner, basePerTurn: 1n, chainPricePerGn: 20_000_000_000n,
     promptBytes: 1024, maxTokens: 640 });
-  assert.equal(tariff.kind, 'upper_bound');
+  assert.equal(tariff.kind, 'envelope_bound');
   assert.equal(tariff.basis, 'sdk_worst_case_turn_gn');
+  assert.equal(tariff.envelope.contentShape, 'ascii_x_repeated');
+  assert.equal(tariff.envelope.scope, 'this serialized request only');
   // 16 G_n per token over the canonical request bytes and 640 output tokens, not a constant 1000 per byte.
   const bytes = BigInt(pricing.encodeChatTurnEnvelope({ version: pricing.CHAT_TURN_VERSION, model: entry.id,
     messages: [{ role: 'user', content: 'x'.repeat(1024) }], max_tokens: 640 }).length);

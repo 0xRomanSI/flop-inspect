@@ -3,6 +3,12 @@
 import { createHash } from 'node:crypto';
 
 export const SCHEMA_VERSION = 'flop-inspect/v1';
+/**
+ * Version of the `data` contract inside the unchanged v1 envelope. 2 is the v0.5.0 evidence contract:
+ * no escrow extrapolation, scenario-labeled preflight totals, null refunds where an event omits them.
+ * See docs/migration.md.
+ */
+export const DATA_CONTRACT = 2;
 export const LEGACY_SCHEMA_VERSION = 'flop-doctor/v1';
 
 function fingerprint(codes) {
@@ -121,6 +127,7 @@ export function buildReport({
 
   return {
     schema,
+    dataContract: DATA_CONTRACT,
     fingerprint: fingerprint(sortedFindings.filter(item => item.severity === 'warn' || item.severity === 'fail')
       .map(item => item.code).concat(errors.map(error => error.fatal ? 'FATAL_SOURCE_ERROR' : 'SOURCE_ERROR'))),
     readOnly: true,
@@ -156,7 +163,18 @@ export const SCHEMA_DOC = {
     2: 'invalid CLI arguments, invalid address/channel ID, or unsafe URL input',
     3: 'required read or diagnostic could not be completed',
   },
+  dataContract: DATA_CONTRACT,
   verdicts: ['ok', 'warn', 'blocked', 'error'],
+  // Exit 0 means a report was produced without a blocking finding. No exit code or status authorizes
+  // a payment, a signature or a recovery call.
+  authorization: 'none',
+  evidenceContract: {
+    escrowCensus: 'Exact observations of the records read at one pinned block. A partial scan supports only deterministic lower floors for the same block; no estimates, standard errors, intervals or network-wide totals are reported.',
+    channelClassification: 'One classifier for channel, wallet and escrow. A gate that was not read is unknown, never absent; such records are gates_unverified.',
+    terminalAmounts: 'An amount is reported only when the closing event carries it. Settled and fraud events carry no refund, so refunded amounts are null with basis not_in_event.',
+    preflightTotals: 'Escrow bounds hold for one reference request; opening fees are illustrative quotes; totals are scenario estimates, never upper or lower bounds.',
+    offerCoverage: 'Bounded indexer sample. scanComplete is true only when every requested page succeeded and every feed/model task was read.',
+  },
   severities: SEVERITIES,
   confidences: CONFIDENCES,
   origins: [...ORIGINS, null],
@@ -178,6 +196,7 @@ SCHEMA_DOC.jsonSchema = {
     'checkedAt', 'verdict', 'counts', 'findings', 'recommendations', 'data', 'errors'],
   properties: {
     schema: { const: SCHEMA_VERSION },
+    dataContract: { const: DATA_CONTRACT },
     fingerprint: { type: 'string', pattern: '^[a-f0-9]{24}$' },
     readOnly: { const: true },
     keyless: { const: true },

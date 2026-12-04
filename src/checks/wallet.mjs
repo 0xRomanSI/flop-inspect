@@ -1,13 +1,11 @@
 import { finding } from '../model.mjs';
 import { validateAddress } from '../chain.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
+import { DEADLINE_MET_BUCKETS, classifyChannel } from '../channel-classify.mjs';
 
-// Each active state, the deadline that unlocks it, and the permissionless call that recovers escrow.
-const RECOVERY = {
-  Open: 'computeChannel.timeout',
-  Settling: 'computeChannel.finalize',
-  PendingAck: 'computeChannel.expire_force_open',
-};
+const ACTIVE = ['Open', 'Settling', 'PendingAck'];
+const HINT_LIMIT = 25;
+const VERIFY_LIMIT = 8;
 
 export async function checkWallet({ provider, profile, address }) {
   const findings = [];
@@ -61,7 +59,8 @@ export async function checkWallet({ provider, profile, address }) {
       'Current holdings and account nonce cannot establish the reason. Inspect a known settlement with flop-inspect channel <id>.');
   }
 
-  data.channels = { explorerHintCount: 0, verifiedActiveOrStuck: [], coverage: 'sampled explorer hints' };
+  data.channels = { explorerHintCount: 0, hintsVerified: 0, hintsNotVerified: 0, verifiedActiveOrStuck: [],
+    coverage: 'sampled explorer hints', completeness: 'hints_only' };
   if (!profile.explorer) {
     data.channels.coverage = 'no configured discovery source';
     return result;
@@ -70,12 +69,12 @@ export async function checkWallet({ provider, profile, address }) {
   try {
     const url = new URL('/api/compute-channels', profile.explorer);
     url.searchParams.set('agent', address);
-    url.searchParams.set('limit', '25');
+    url.searchParams.set('limit', String(HINT_LIMIT));
     const response = await provider.fetchJson(url.href);
     if (!response.ok) throw new Error();
     const rows = Array.isArray(response.data) ? response.data : response.data?.data;
     if (!Array.isArray(rows)) throw new Error();
-    hints = [...new Set(rows.slice(0, 25).map(row => row?.channelId)
+    hints = [...new Set(rows.slice(0, HINT_LIMIT).map(row => row?.channelId)
       .filter(id => typeof id === 'string' && /^0x[0-9a-f]{64}$/i.test(id)).map(id => id.toLowerCase()))];
   } catch {
     data.channels.coverage = 'explorer unavailable';
@@ -84,28 +83,48 @@ export async function checkWallet({ provider, profile, address }) {
   }
   data.channels.explorerHintCount = hints.length;
   const accountId = (await validateAddress(address, profile.ss58Format)).accountIdHex;
-  const reads = await Promise.allSettled(hints.slice(0, 8).map(id => provider.getChannelState(id)));
+  const checked = hints.slice(0, VERIFY_LIMIT);
+  data.channels.hintsNotVerified = hints.length - checked.length;
+  const reads = await Promise.allSettled(checked.map(id => provider.getChannelEvidence(id)));
   for (const read of reads) {
     if (read.status === 'rejected') {
       errors.push({ source: 'rpc', fatal: false, message: 'A hinted ComputeChannel entry could not be verified.' });
       continue;
     }
-    const channel = read.value;
-    if (channel.agentAccountId !== accountId || !Object.hasOwn(RECOVERY, channel.state)) continue;
-    const deadline = channel.state === 'Settling' ? channel.challengeEnd
-      : channel.state === 'PendingAck' ? channel.ackDeadline : channel.openedAt + channel.maxDuration;
+    data.channels.hintsVerified += 1;
+    const { channel, gates, block } = read.value;
+    if (channel.agentAccountId !== accountId || !ACTIVE.includes(channel.state)) continue;
+    // Same classifier and same-block gates as `channel` and `escrow`.
+    const c = classifyChannel(channel, block.number, gates);
     data.channels.verifiedActiveOrStuck.push({
       channelId: channel.channelId, state: channel.state, escrowFlop: formatFlop(channel.escrow, 18),
-      deadlineBlock: raw(deadline), pastDue: deadline !== null && snapshot.finalizedNumber > deadline,
-      recoveryCall: RECOVERY[channel.state],
+      class: c.cls, bucket: c.bucket, deadlineBlock: c.deadline === null ? null : c.deadline.toString(),
+      deadlineRule: c.deadlineRule, deadlineConditionMet: c.deadlineConditionMet,
+      pastDue: DEADLINE_MET_BUCKETS.includes(c.bucket), recoveryCall: c.recoveryCall,
+      unverifiedGates: c.unverifiedGates, gatesBlock: block.number.toString(),
     });
   }
+  if (data.channels.hintsNotVerified || hints.length >= HINT_LIMIT) data.channels.completeness = 'partial_hints';
   const stuck = data.channels.verifiedActiveOrStuck.filter(channel => channel.pastDue);
   if (stuck.length) {
-    add('WALLET_HAS_STUCK_CHANNELS', 'wallet', 'fail', 'Verified channel(s) past a recovery deadline',
-      `Escrow remains in finalized channels past their deadline. Recovery: ${[...new Set(stuck.map(c => c.recoveryCall))].join(', ')}.`,
+    add('WALLET_HAS_STUCK_CHANNELS', 'wallet', 'fail', 'Verified channel(s) meet a recovery deadline condition',
+      `Escrow remains in finalized channels whose deadline condition holds, with every gate read. Calls: ${[...new Set(stuck.map(c => c.recoveryCall).filter(Boolean))].join(', ') || 'none'}. A deadline condition is not an authorization.`,
       { channels: stuck },
       [`Inspect with flop-inspect channel ${sanitizeText(stuck[0].channelId)} for channel state and the recovery fee estimate.`]);
+  }
+  const unverified = data.channels.verifiedActiveOrStuck.filter(channel => channel.class === 'gates_unverified');
+  if (unverified.length) {
+    findings.push(finding({ code: 'WALLET_CHANNEL_ELIGIBILITY_UNVERIFIED', category: 'wallet', severity: 'warn',
+      confidence: 'confirmed', origin: 'unknown', title: 'Some channels have unread dispute or escalation gates',
+      summary: `${unverified.length} active channel(s) could not be classified because a gate read failed. They are not reported as stuck or recoverable.`,
+      evidence: { channels: unverified } }));
+  }
+  const disputed = data.channels.verifiedActiveOrStuck.filter(channel => channel.bucket === 'disputed');
+  if (disputed.length) {
+    findings.push(finding({ code: 'WALLET_HAS_DISPUTED_CHANNELS', category: 'wallet', severity: 'warn',
+      confidence: 'confirmed', origin: 'unknown', title: 'Some channels are disputed or frozen',
+      summary: `${disputed.length} active channel(s) have an open dispute or TOPLOC escalation. Their payout depends on the dispute phase.`,
+      evidence: { channels: disputed } }));
   }
   return result;
 }

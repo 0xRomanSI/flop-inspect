@@ -3,10 +3,12 @@
 
 import { hexToU8a, stringToU8a, u8aConcat, u8aToHex } from '@polkadot/util';
 import { blake2AsU8a, checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
-import { TWO_128 } from './census-stats.mjs';
+import { GATES } from './channel-classify.mjs';
 import { safeFetchJson, TransportReadError } from './net.mjs';
 import { openRpc } from './rpc.mjs';
 import { readPublicSnapshot, readPublicFees, comparePublicFinality } from './public-chain.mjs';
+
+const TWO_128 = 1n << 128n;
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -287,7 +289,11 @@ const AUX_MAPS = {
   challengeWindowExtensions: v => Number(v.toString()),
 };
 
-/** Enumerate the small per-channel maps a census needs. Each reports complete, truncated or unavailable. */
+/**
+ * Enumerate the small per-channel maps a census needs. Each reports `complete`, `truncated`,
+ * `unavailable` (not in this runtime) or `failed` (a read error). Only a complete map establishes
+ * that an ID without an entry has none.
+ */
 export async function readCensusAuxiliary(at) {
   const out = {};
   for (const [name, decode] of Object.entries(AUX_MAPS)) {
@@ -296,26 +302,124 @@ export async function readCensusAuxiliary(at) {
     const entries = new Map();
     let startKey;
     let status = 'complete';
-    for (;;) {
-      const size = Math.min(500, AUX_CAP + 1 - entries.size);
-      const rows = await storage.entriesPaged({ args: [], pageSize: size, startKey });
-      for (const [key, raw] of rows) {
-        if (entries.size >= AUX_CAP) { status = 'truncated'; break; }
-        const value = raw?.isSome ? raw.unwrap() : raw;
-        if (raw?.isNone) continue;
-        entries.set(key.args[0].toHex().toLowerCase(), decode(value));
+    try {
+      for (;;) {
+        const size = Math.min(500, AUX_CAP + 1 - entries.size);
+        const rows = await storage.entriesPaged({ args: [], pageSize: size, startKey });
+        for (const [key, raw] of rows) {
+          if (entries.size >= AUX_CAP) { status = 'truncated'; break; }
+          const value = raw?.isSome ? raw.unwrap() : raw;
+          if (raw?.isNone) continue;
+          entries.set(key.args[0].toHex().toLowerCase(), decode(value));
+        }
+        if (status === 'truncated' || rows.length < size) break;
+        startKey = rows.at(-1)[0].toHex();
       }
-      if (status === 'truncated' || rows.length < size) break;
-      startKey = rows.at(-1)[0].toHex();
+    } catch {
+      status = 'failed';
     }
     out[name] = { status, count: entries.size, entries };
   }
   return out;
 }
 
+/** Decode one per-ID gate read. `ChallengeWindowExtensions` is a default-valued map: 0 is "none". */
+function gateFromRead(name, raw) {
+  if (name === 'challengeWindowExtensions') {
+    const count = Number(raw.toString());
+    return count > 0 ? { status: 'present', value: count } : { status: 'absent' };
+  }
+  if (raw?.isNone) return { status: 'absent' };
+  if (!raw?.isSome) return { status: 'unknown', reason: 'undecodable' };
+  return { status: 'present', value: AUX_MAPS[name](raw.unwrap()) };
+}
+
+const GATE_BATCH = 250;
+/**
+ * Read the gating maps for specific channel IDs at one block. Returns Map(id -> { gate -> evidence }).
+ * Batches use `state_queryStorageAt` through `.multi`. A map missing from the runtime or a failed
+ * batch leaves those gates `unknown`; it is never read as absence.
+ */
+export async function readChannelGates(at, ids, names = GATES) {
+  const out = new Map(ids.map(id => [id.toLowerCase(), {}]));
+  for (const name of names) {
+    const storage = at.query.computeChannel?.[name];
+    for (let i = 0; i < ids.length; i += GATE_BATCH) {
+      const chunk = ids.slice(i, i + GATE_BATCH);
+      let values = null;
+      let reason = storage ? 'read_failed' : 'storage_unavailable';
+      if (storage) {
+        try {
+          values = storage.multi ? await storage.multi(chunk.map(id => hexToU8a(id)))
+            : await Promise.all(chunk.map(id => storage(hexToU8a(id))));
+        } catch {
+          values = null;
+        }
+      }
+      chunk.forEach((id, index) => {
+        let evidence;
+        try {
+          evidence = values ? gateFromRead(name, values[index]) : { status: 'unknown', reason };
+        } catch {
+          evidence = { status: 'unknown', reason: 'undecodable' };
+        }
+        out.get(id.toLowerCase())[name] = evidence;
+      });
+    }
+  }
+  return out;
+}
+
+/** Per-record gates from complete maps; IDs outside a non-complete map stay unknown. */
+export function gatesFromMaps(auxiliary, id) {
+  const key = id.toLowerCase();
+  return Object.fromEntries(GATES.map(name => {
+    const map = auxiliary?.[name];
+    if (map?.status !== 'complete') return [name, { status: 'unknown', reason: `map_${map?.status ?? 'unavailable'}` }];
+    return [name, map.entries.has(key) ? { status: 'present', value: map.entries.get(key) } : { status: 'absent' }];
+  }));
+}
+
+/** Upper bound on per-ID gate lookups a census makes when a gating map is not complete. */
+export const CENSUS_GATE_LOOKUP_CAP = 5_000;
+
+/**
+ * Complete the gates of held records whose maps were not read in full, with bounded per-ID lookups
+ * at the same block. Records beyond the cap keep their unknown gates.
+ */
+export async function completeCensusGates(records, auxiliary, lookup) {
+  const gates = new Map(records.map(row => [row.channelId.toLowerCase(), gatesFromMaps(auxiliary, row.channelId)]));
+  const incomplete = GATES.filter(name => auxiliary?.[name]?.status !== 'complete');
+  const summary = { attempted: 0, resolved: 0, skippedOverCap: 0, maps: incomplete };
+  if (!incomplete.length) return { gates, summary };
+  const held = records.filter(row => row.state !== 'Closed').map(row => row.channelId.toLowerCase());
+  const ids = held.slice(0, CENSUS_GATE_LOOKUP_CAP);
+  summary.skippedOverCap = held.length - ids.length;
+  if (!ids.length) return { gates, summary };
+  summary.attempted = ids.length;
+  let read;
+  try {
+    read = await lookup(ids, incomplete);
+  } catch {
+    return { gates, summary };
+  }
+  for (const id of ids) {
+    const found = read.get(id) ?? {};
+    const record = gates.get(id);
+    let resolved = true;
+    for (const name of incomplete) {
+      if (found[name] && found[name].status !== 'unknown') record[name] = { ...found[name], basis: 'per_id_lookup' };
+      else resolved = false;
+    }
+    if (resolved) summary.resolved += 1;
+  }
+  return { gates, summary };
+}
+
 /**
  * Enumerate ComputeChannel.Channels at one finalized block from the block-derived offset,
  * `pageSize` records per page, up to `maxRecords`. Each page costs two reads (keys, then values).
+ * The gating maps are read at the same block.
  */
 export async function readChannelCensus(at, { maxRecords = 10_000, pageSize = 250, blockHash } = {}) {
   const storage = at.query.computeChannel?.channels;
@@ -330,17 +434,37 @@ export async function readChannelCensus(at, { maxRecords = 10_000, pageSize = 25
   const walk = await enumerateFromOffset({ page, prefixHex: storage.keyPrefix(), offset, maxRecords, pageSize });
   const records = walk.records.filter(row => row.value.isSome).map(row => censusRow(row.id, row.value.unwrap()));
   const auxiliary = await readCensusAuxiliary(at);
-  return { records, pages: walk.pages, complete: walk.complete, threshold: walk.threshold, offset, keyHasher: hasher, auxiliary };
+  const { gates, summary } = await completeCensusGates(records, auxiliary, (ids, names) => readChannelGates(at, ids, names));
+  return { records, pages: walk.pages, complete: walk.complete, offset, keyHasher: hasher, auxiliary, gates,
+    gateLookups: summary };
 }
 
-const HISTORICAL_STATE = /state already discarded|state.*(?:pruned|not available|unavailable)|unknown block|header was not found|block.*not found/i;
+// Only the node's own error message (or a fixture's) is matched, never a transport failure.
+const HISTORICAL_STATE = /state already discarded|state.*(?:pruned|not available|unavailable)/i;
+const nodeMessage = error => error?.code === 'RPC_READ_REJECTED' ? String(error.rpcErrorMessage ?? '')
+  : error instanceof TransportReadError ? '' : String(error?.message ?? '');
+export const isHistoricalStateError = error => HISTORICAL_STATE.test(nodeMessage(error));
+
+/**
+ * Read a header by hash. A `null` result is the node's definitive "no such block"; a transport
+ * failure, timeout or other refusal is rethrown so it is reported as a failed read, not as an
+ * unknown block.
+ */
+async function readHeader(api, hash, send) {
+  if (send) {
+    const raw = await send('chain_getHeader', [hash]);
+    if (raw === null) throw new CensusBlockError('The RPC knows no block with that hash.', 'BLOCK_UNKNOWN');
+  }
+  return api.rpc.chain.getHeader(hash);
+}
 
 /**
  * Resolve the block a census reads: the finalized head, or a pinned finalized block. A pinned block
  * is accepted only when its hash comes from the canonical chain at or below the finalized head and its
- * header carries the requested number; a supplied hash must match it.
+ * header carries the requested number; a supplied hash must match it. `send` is the raw read used to
+ * tell a definitive unknown block from a failed read.
  */
-export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = null } = {}) {
+export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = null, send = null } = {}) {
   if (atBlock === null && atHash === null) {
     return { number: snap.finalizedNumber, hash: snap.finalizedHash, at: snap.at, specVersion: snap.specVersion,
       basis: 'finalized_head', hashVerified: true };
@@ -358,12 +482,7 @@ export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = n
   } else {
     hash = atHash.toLowerCase();
   }
-  let header;
-  try {
-    header = await api.rpc.chain.getHeader(hash);
-  } catch {
-    throw new CensusBlockError('The RPC knows no block with that hash.', 'BLOCK_UNKNOWN');
-  }
+  const header = await readHeader(api, hash, send);
   const headerNumber = big(header.number);
   if (number !== null && headerNumber !== number) {
     throw new CensusBlockError('The RPC returned a header for a different height.', 'BLOCK_IDENTITY_INCONSISTENT');
@@ -379,7 +498,7 @@ export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = n
     at = await api.at(hash);
     await at.query.computeChannel?.channels?.keysPaged?.({ args: [], pageSize: 1 });
   } catch (error) {
-    if (HISTORICAL_STATE.test(String(error?.message ?? ''))) {
+    if (isHistoricalStateError(error)) {
       throw new CensusBlockError('The RPC does not serve state at that block (pruned or unavailable).', 'HISTORICAL_STATE_UNAVAILABLE');
     }
     throw error;
@@ -577,8 +696,9 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
       burned: settled ? unsignedArg(args[2]) : null,
       aggregateGn: settled ? unsignedArg(args[3]) : spec.aggregateGnArg !== undefined ? unsignedArg(args[spec.aggregateGnArg]) : null,
       cooperative: settled && args[4] !== undefined ? args[4] === 'true' : null,
-      refunded: spec.refundArg === null ? null : spec.refundArg !== undefined ? unsignedArg(args[spec.refundArg])
-        : paid ? 0n : null,
+      // Only an event that carries a refund field establishes the refunded amount. Settled carries none:
+      // a cooperative settlement and a unilateral finalize can both return unused escrow to the agent.
+      refunded: spec.refundArg === null || spec.refundArg === undefined ? null : unsignedArg(args[spec.refundArg]),
       slashed: spec.slashedArg !== undefined ? unsignedArg(args[spec.slashedArg]) : null,
       tx: row.tx,
       viaHook: row.phase === 'hook',
@@ -611,8 +731,9 @@ export function createLiveProvider({
 
   function ensureApi() {
     // Metadata uses a separate bounded connection. Its failure cannot close the public-read connection.
-    apiPromise ??= openTransport(rpcUrl || profile.rpcWss, { timeoutMs, lookup }).then(rpc => connectChain({
-      rpcUrl: rpcUrl || profile.rpcWss, expectedGenesisHash: profile.genesisHash, timeoutMs, lookup, rpc }));
+    apiPromise ??= openTransport(rpcUrl || profile.rpcWss, { timeoutMs, lookup }).then(async rpc => ({
+      ...await connectChain({ rpcUrl: rpcUrl || profile.rpcWss, expectedGenesisHash: profile.genesisHash, timeoutMs, lookup, rpc }),
+      send: rpc.send }));
     return apiPromise;
   }
 
@@ -684,15 +805,23 @@ export function createLiveProvider({
       const snap = await this.getDeepSnapshot();
       return readChannelState(snap.at, channelId);
     },
+    /** The record and its gating maps, read at one finalized block. */
+    async getChannelEvidence(channelId) {
+      const snap = await this.getDeepSnapshot();
+      const channel = await readChannelState(snap.at, channelId);
+      const gates = channel.state === 'Absent' || channel.state === 'Closed' ? {}
+        : (await readChannelGates(snap.at, [channelId])).get(channelId.toLowerCase());
+      return { channel, gates, block: { number: BigInt(snap.finalizedNumber), hash: snap.finalizedHash } };
+    },
     async getChannelCensus({ maxRecords, atBlock = null, atHash = null } = {}) {
       const snap = await this.getDeepSnapshot();
-      const { api } = await ensureApi();
-      const block = await resolveCensusBlock(api, snap, { atBlock, atHash });
+      const { api, send } = await ensureApi();
+      const block = await resolveCensusBlock(api, snap, { atBlock, atHash, send });
       let census;
       try {
         census = await readChannelCensus(block.at, { maxRecords, blockHash: block.hash });
       } catch (error) {
-        if (HISTORICAL_STATE.test(String(error?.message ?? ''))) {
+        if (isHistoricalStateError(error)) {
           throw new CensusBlockError('The RPC does not serve state at that block (pruned or unavailable).', 'HISTORICAL_STATE_UNAVAILABLE');
         }
         throw error;
@@ -774,6 +903,45 @@ export function createLiveProvider({
       }
     },
   };
+}
+
+// Fixture gating maps. `census.auxiliary` holds the chain's true map contents. `census.mapStatus`
+// overrides how the enumeration fared per map (truncated, failed or unavailable) and
+// `census.lookupStatus` how per-ID lookups fare (failed or unavailable). `census.unavailableMaps`
+// removes a map from the runtime altogether.
+const FIXTURE_DECODE = {
+  disputes: v => ({ respondBy: BigInt(v.respondBy), awaiting: v.awaiting === 'challenger' ? 'challenger' : 'miner' }),
+  toplocEscalations: v => ({ deadline: BigInt(v.deadline) }),
+  settlementTariffPay: v => BigInt(v),
+  forwardPositions: () => true,
+  challengeWindowExtensions: v => Number(v),
+};
+function fixtureTruth(census, name) {
+  return new Map(Object.entries(census.auxiliary?.[name] ?? {}).map(([id, value]) => [id.toLowerCase(), FIXTURE_DECODE[name](value)]));
+}
+function fixtureAuxiliary(census) {
+  return Object.fromEntries(GATES.map(name => {
+    const status = (census.unavailableMaps ?? []).includes(name) ? 'unavailable' : census.mapStatus?.[name] ?? 'complete';
+    const entries = status === 'complete' ? fixtureTruth(census, name) : new Map();
+    return [name, { status, count: entries.size, entries }];
+  }));
+}
+async function fixtureGateLookup(census, ids, names) {
+  const out = new Map(ids.map(id => [id.toLowerCase(), {}]));
+  for (const name of names) {
+    const failure = (census.unavailableMaps ?? []).includes(name) ? 'storage_unavailable'
+      : census.lookupStatus?.[name] === 'failed' ? 'read_failed'
+        : census.lookupStatus?.[name] === 'unavailable' ? 'storage_unavailable' : null;
+    const truth = fixtureTruth(census, name);
+    for (const id of ids) {
+      const key = id.toLowerCase();
+      const value = truth.get(key);
+      out.get(key)[name] = failure ? { status: 'unknown', reason: failure }
+        : value === undefined || (name === 'challengeWindowExtensions' && !(value > 0)) ? { status: 'absent' }
+          : { status: 'present', value };
+    }
+  }
+  return out;
 }
 
 /** Create an offline deterministic provider backed by a JSON fixture file/object. */
@@ -937,23 +1105,21 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         const row = await this.getChannelState(id);
         if (row.state !== 'Absent') records.push(row);
       }
-      const aux = census.auxiliary ?? {};
-      const decode = {
-        disputes: v => ({ respondBy: BigInt(v.respondBy), awaiting: v.awaiting === 'challenger' ? 'challenger' : 'miner' }),
-        toplocEscalations: v => ({ deadline: BigInt(v.deadline) }),
-        settlementTariffPay: v => BigInt(v),
-        forwardPositions: () => true,
-        challengeWindowExtensions: v => Number(v),
-      };
-      const auxiliary = Object.fromEntries(Object.entries(decode).map(([name, fn]) => {
-        if ((census.unavailableMaps ?? []).includes(name)) return [name, { status: 'unavailable', count: 0, entries: new Map() }];
-        const entries = new Map(Object.entries(aux[name] ?? {}).map(([id, value]) => [id.toLowerCase(), fn(value)]));
-        return [name, { status: 'complete', count: entries.size, entries }];
-      }));
-      return { records, pages: walk.pages, complete: walk.complete, threshold: walk.threshold, offset: censusOffset(hash),
-        keyHasher: 'Blake2_128Concat', auxiliary,
+      const auxiliary = fixtureAuxiliary(census);
+      const { gates, summary } = await completeCensusGates(records, auxiliary,
+        async (ids, names) => fixtureGateLookup(census, ids, names));
+      return { records, pages: walk.pages, complete: walk.complete, offset: censusOffset(hash),
+        keyHasher: 'Blake2_128Concat', auxiliary, gates, gateLookups: summary,
         at: { number, hash, specVersion: snap.specVersion, basis: atBlock === null && atHash === null ? 'finalized_head' : 'pinned_block',
           hashVerified: true, finalizedHead: finalized } };
+    },
+    async getChannelEvidence(channelId) {
+      if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
+      const snap = await this.getSnapshot();
+      const channel = await this.getChannelState(channelId);
+      const gates = channel.state === 'Absent' || channel.state === 'Closed' ? {}
+        : (await fixtureGateLookup(fixture.census ?? {}, [channelId.toLowerCase()], GATES)).get(channelId.toLowerCase());
+      return { channel, gates, block: { number: BigInt(snap.finalizedNumber), hash: snap.finalizedHash } };
     },
 
     async getCampaignState() {

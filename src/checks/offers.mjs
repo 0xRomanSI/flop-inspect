@@ -20,9 +20,11 @@ function unsigned(value) {
 }
 
 /**
- * One-turn tariff upper bound from the official SDK direct-path pricing: the miner's published per-token
- * G_n rates for this model (gateway catalog), bounded by `worstCaseTurnGn` over a canonical request of
- * `promptBytes` content and `maxTokens` output, priced at `BasePerTurn + pricePerGn * G_n`.
+ * One-turn tariff bound from the official SDK direct-path pricing: the miner's published per-token
+ * G_n rates for this model (gateway catalog), bounded by `worstCaseTurnGn` over ONE reference request
+ * (a single user message of `promptBytes` ASCII "x" bytes and `maxTokens` output), priced at
+ * `BasePerTurn + pricePerGn * G_n`. The bound holds for that serialized envelope only: other content
+ * of the same length can serialize to more bytes (JSON escaping, multibyte text) and need more work.
  * Returns `{ kind: 'unknown', reason }` instead of guessing when any input is missing.
  */
 export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePerGn = null, promptBytes, maxTokens, nowMs }) {
@@ -43,16 +45,24 @@ export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePe
     priceSource = 'catalog_flop_per_gn';
   }
   if (!pricePerGn) return { kind: 'unknown', reason: 'price_per_gn_unavailable' };
+  // The reference request must fit the model's published output cap, or no request of that shape is supported.
+  if (Number.isSafeInteger(model.maxOutputTokens) && maxTokens > model.maxOutputTokens) {
+    return { kind: 'unknown', reason: 'max_tokens_exceeds_model_output_cap' };
+  }
   const envelope = { version: pricing.CHAT_TURN_VERSION, model: entry.id,
     messages: [{ role: 'user', content: 'x'.repeat(promptBytes) }], max_tokens: maxTokens };
   let gn;
+  let encodedBytes = null;
   try {
     gn = pricing.worstCaseTurnGn(model.price, model.contextLength, envelope);
+    encodedBytes = pricing.encodeChatTurnEnvelope ? pricing.encodeChatTurnEnvelope(envelope).length : null;
   } catch {
     return { kind: 'unknown', reason: 'worst_case_gn_unavailable' };
   }
   return {
-    kind: 'upper_bound', basis: 'sdk_worst_case_turn_gn', valueRaw: basePerTurn + pricePerGn * gn,
+    kind: 'envelope_bound', basis: 'sdk_worst_case_turn_gn', valueRaw: basePerTurn + pricePerGn * gn,
+    envelope: { messages: 1, role: 'user', contentBytes: promptBytes, contentShape: 'ascii_x_repeated',
+      encodedBytes, maxTokens, scope: 'this serialized request only' },
     gnBound: gn, pricePerGnRaw: pricePerGn, priceSource,
     gnPerPromptToken: source?.gn_per_prompt_token ?? null, gnPerCompletionToken: source?.gn_per_completion_token ?? null,
     contextLength: model.contextLength ?? null, priceExpiresAt: model.priceExpiresAt ?? null, reason: null,
@@ -114,6 +124,41 @@ function summarizeIndexerFacts(facts) {
       fraudUpheld: counter(reliability.fraudUpheld),
     } : null,
   };
+}
+
+/** Runtime identity gate: exact SDK spec allowlist and the profile's transaction version. */
+export function runtimeCompatibility(snapshot, profile, supported) {
+  const specVersion = snapshot?.specVersion ?? null;
+  const transactionVersion = snapshot?.transactionVersion ?? null;
+  const expectedTransactionVersion = profile.transactionVersion ?? null;
+  const specQualified = specVersion === null || !Array.isArray(supported) ? null : supported.includes(specVersion);
+  const txMatches = transactionVersion === null || expectedTransactionVersion === null ? null
+    : transactionVersion === expectedTransactionVersion;
+  const status = specQualified === false || txMatches === false ? 'unsupported'
+    : specQualified === true && txMatches === true ? 'supported' : 'unknown';
+  return { status, specVersion, transactionVersion, expectedTransactionVersion, specQualified, txMatches,
+    basis: 'bundled @flop-labs/sdk SUPPORTED_SPEC_VERSIONS and the network profile transaction version' };
+}
+
+/**
+ * Compare a signed offer with the trusted model identity of the gateway catalog, as the official
+ * client does: the model hash and the precision discriminant must be equal. A missing or malformed
+ * identity leaves the comparison unknown.
+ */
+export function modelIdentityCheck(offer, entry, pricing) {
+  if (!entry || !pricing?.directIdentityFromCatalog || !Number.isInteger(offer.precision)) {
+    return { status: 'unverified', catalogPrecision: null };
+  }
+  let identity;
+  try {
+    identity = pricing.directIdentityFromCatalog(entry);
+  } catch {
+    return { status: 'unverified', catalogPrecision: null };
+  }
+  const hash = '0x' + Buffer.from(identity.modelHash).toString('hex');
+  if (hash !== offer.modelHash) return { status: 'model_hash_mismatch', catalogPrecision: identity.precision };
+  if (identity.precision !== offer.precision) return { status: 'precision_mismatch', catalogPrecision: identity.precision };
+  return { status: 'matches', catalogPrecision: identity.precision };
 }
 
 export async function checkOffers({
@@ -191,8 +236,11 @@ export async function checkOffers({
   const hashes = HEX32.test(filter) ? [filter] : matchedHashes.slice(0, 4);
   const tasks = feeds.flatMap(feed => (hashes.length ? hashes : [null]).map(hash => ({ feed, hash })));
   // The feeds have no price ordering or filter, so a bounded number of pages is scanned and ranked
-  // locally before the expensive per-offer chain checks.
-  const pagesPerTask = Math.max(1, Math.floor(MAX_PAGES / Math.max(tasks.length, 1)));
+  // locally before the expensive per-offer chain checks. MAX_PAGES is one budget for the whole run,
+  // across feeds and model filters. Tasks beyond it are skipped and reported, never silently dropped.
+  const budgeted = tasks.slice(0, MAX_PAGES);
+  const skippedTasks = tasks.slice(MAX_PAGES).map(({ feed, hash }) => ({ feed: new URL(feed).origin, model: hash }));
+  const extraPerTask = budgeted.length ? Math.floor((MAX_PAGES - budgeted.length) / budgeted.length) : 0;
   async function readPage(feed, hash, offset) {
     const url = new URL(`${feed.replace(/\/$/, '')}/api/session-offers`);
     url.searchParams.set('limit', String(PAGE_SIZE));
@@ -203,26 +251,39 @@ export async function checkOffers({
       const response = await provider.fetchJson(url.href);
       if (response.ok && Array.isArray(response.data?.data)) {
         const total = Number.isSafeInteger(response.data.pagination?.total) ? response.data.pagination.total : null;
-        return { rows: response.data.data.slice(0, PAGE_SIZE), total,
+        return { offset, rows: response.data.data.slice(0, PAGE_SIZE), total,
           hasMore: response.data.pagination?.hasMore === true || response.data.data.length >= PAGE_SIZE };
       }
     } catch {
       // All unavailable responses use the same diagnostic and preserve partial results.
     }
-    return { rows: null, total: null, hasMore: null };
+    return { offset, rows: null, total: null, hasMore: null };
   }
-  const pages = await Promise.all(tasks.map(async ({ feed, hash }) => {
+  const pages = await Promise.all(budgeted.map(async ({ feed, hash }) => {
     const first = await readPage(feed, hash, 0);
-    if (!first.rows || !first.hasMore || pagesPerTask === 1) return { feed, hash, ...first, pagesRead: first.rows ? 1 : 0 };
-    const more = first.total !== null ? Math.min(pagesPerTask - 1, Math.ceil(first.total / PAGE_SIZE) - 1) : pagesPerTask - 1;
-    const rest = await Promise.all(Array.from({ length: Math.max(more, 0) }, (_, i) => readPage(feed, hash, (i + 1) * PAGE_SIZE)));
-    const read = rest.filter(page => page.rows);
-    const last = rest.at(-1) ?? first;
-    return { feed, hash, rows: [...first.rows, ...read.flatMap(page => page.rows)], total: first.total,
-      hasMore: last.rows ? last.hasMore : true, pagesRead: 1 + read.length };
+    const requested = [first];
+    if (first.rows && first.hasMore && extraPerTask > 0) {
+      const more = first.total !== null ? Math.min(extraPerTask, Math.ceil(first.total / PAGE_SIZE) - 1) : extraPerTask;
+      requested.push(...await Promise.all(Array.from({ length: Math.max(more, 0) },
+        (_, i) => readPage(feed, hash, (i + 1) * PAGE_SIZE))));
+    }
+    // Every requested offset is accounted for; a failed interior page makes the scan incomplete even
+    // when a later page answers.
+    const ok = requested.filter(page => page.rows);
+    const failedOffsets = requested.filter(page => !page.rows).map(page => page.offset);
+    const last = requested.at(-1);
+    const coveredTotal = first.total === null || ok.reduce((n, page) => n + page.rows.length, 0) >= first.total;
+    const exhausted = !failedOffsets.length && last.rows !== null && last.hasMore === false && coveredTotal;
+    return { feed, hash, rows: first.rows ? ok.flatMap(page => page.rows) : null, total: first.total,
+      hasMore: exhausted ? false : true, pagesRequested: requested.length, pagesRead: ok.length, failedOffsets,
+      complete: exhausted };
   }));
 
-  const [sdk, deep, pricing] = await Promise.all([sdkLoad, deepRead, pricingLoad]);
+  const [sdk, deep, pricing, sdkRoot] = await Promise.all([sdkLoad, deepRead, pricingLoad,
+    import('@flop-labs/sdk').catch(() => null)]);
+  // The official client refuses a runtime outside its exact allowlist or another transaction version,
+  // so no candidate can be admitted, priced as supported or qualified on such a runtime.
+  const runtimeGate = runtimeCompatibility(snapshot, profile, sdkRoot?.SUPPORTED_SPEC_VERSIONS);
   if (live && !sdk) add('OFFER_CRYPTO_UNAVAILABLE', 'warn', 'Offer signature verifier unavailable',
     'Treat sampled listings as advertised supply.', [], 'unknown');
   if (live && snapshot && !deep) add('OFFER_METADATA_UNAVAILABLE', 'warn', 'Offer admission metadata unavailable',
@@ -232,10 +293,14 @@ export async function checkOffers({
   const conflicting = new Set();
   let rejected = 0;
   let unsafeEndpoints = 0;
-  for (const { feed, hash, rows } of pages) {
+  for (const { feed, hash, rows, failedOffsets } of pages) {
     if (!rows) {
       errors.push({ source: new URL(feed).origin, fatal: false, message: 'Offer feed unavailable or returned an unexpected payload.' });
       continue;
+    }
+    if (failedOffsets.length) {
+      errors.push({ source: new URL(feed).origin, fatal: false,
+        message: `${failedOffsets.length} offer page(s) failed (offsets ${failedOffsets.join(', ')}); discovery is incomplete.` });
     }
     for (const row of rows) {
       let offer;
@@ -290,8 +355,9 @@ export async function checkOffers({
     }
     pricedModels.add(offer.modelHash);
     const model = await memo(modelReads, offer.modelHash, () => provider.getModelInfo(offer.modelHash));
-    const tariff = sdkTurnTariff({ pricing, entry: catalogEntries.get(offer.modelHash), miner: offer.miner,
-      basePerTurn: deep?.basePerTurn ?? null, chainPricePerGn: model?.pricePerGn ?? null, promptBytes, maxTokens, nowMs });
+    const tariff = runtimeGate.status === 'unsupported' ? { kind: 'unknown', reason: 'runtime_unsupported_by_sdk' }
+      : sdkTurnTariff({ pricing, entry: catalogEntries.get(offer.modelHash), miner: offer.miner,
+        basePerTurn: deep?.basePerTurn ?? null, chainPricePerGn: model?.pricePerGn ?? null, promptBytes, maxTokens, nowMs });
     return { ...candidate, model, tariff };
   }
   const priced = [];
@@ -301,10 +367,10 @@ export async function checkOffers({
   }
   for (const row of priced) {
     row.evaluation = evaluateOffer({ minEscrow: row.offer.minEscrow,
-      tariffEstimate: row.tariff.kind === 'upper_bound' ? row.tariff.valueRaw : null, budget });
+      tariffEstimate: row.tariff.kind === 'envelope_bound' ? row.tariff.valueRaw : null, budget });
   }
   // Within budget first, then a known tariff bound, then the lowest estimated escrow; ties are stable.
-  const rank = row => [budget !== null && row.evaluation.escrowFitsBudget ? 0 : 1, row.tariff.kind === 'upper_bound' ? 0 : 1];
+  const rank = row => [budget !== null && row.evaluation.escrowFitsBudget ? 0 : 1, row.tariff.kind === 'envelope_bound' ? 0 : 1];
   priced.sort((a, b) => {
     const [ra, rb] = [rank(a), rank(b)];
     if (ra[0] !== rb[0]) return ra[0] - rb[0];
@@ -319,7 +385,7 @@ export async function checkOffers({
       deep && sdk ? memo(minerReads, offer.miner, () => provider.getMinerInfo(offer.miner, sdk)) : null,
       deep && live ? provider.isOfferNonceUnused(offer.miner, offer.nonce).catch(() => null) : null,
     ]);
-    const tariffEstimate = tariff.kind === 'upper_bound' ? tariff.valueRaw : null;
+    const tariffEstimate = tariff.kind === 'envelope_bound' ? tariff.valueRaw : null;
     let feeProfileMatches = null;
     if (live && deep && sdk) {
       try { feeProfileMatches = (await provider.getOfferFeeProfile(sdk)) === offer.feeProfile; }
@@ -328,10 +394,17 @@ export async function checkOffers({
     const maxTurnsAccepted = live && deep?.maxSettlementTurns != null
       ? offer.maxTurns > 0 && offer.maxTurns <= deep.maxSettlementTurns : null;
     const fresh = snapshot?.bestNumber != null ? offer.expiry > snapshot.bestNumber + EXPIRY_MARGIN : null;
-    const checks = [fresh, nonceUnused, feeProfileMatches, maxTurnsAccepted,
-      model?.verified ?? null, miner?.active ?? null, miner?.calibration?.current ?? null];
+    const identity = modelIdentityCheck(offer, catalogEntries.get(offer.modelHash), pricing);
+    const identityMatches = identity.status === 'matches' ? true : identity.status === 'unverified' ? null : false;
+    const runtimeSupported = runtimeGate.status === 'supported' ? true : runtimeGate.status === 'unsupported' ? false : null;
+    const gates = { runtimeSupported, identityMatches, fresh, nonceUnused, feeProfileMatches, maxTurnsAccepted,
+      modelVerified: model?.verified ?? null, minerActive: miner?.active ?? null,
+      calibrationCurrent: miner?.calibration?.current ?? null };
+    const checks = Object.values(gates);
     const admission = checks.includes(false) ? 'blocked' : sdk && checks.every(check => check === true)
       ? 'passes_sampled_chain_checks' : 'unconfirmed';
+    const admissionBlockers = Object.entries(gates).filter(([, value]) => value === false).map(([key]) => key);
+    const admissionUnknown = Object.entries(gates).filter(([, value]) => value === null).map(([key]) => key);
     let openFeeRaw = null;
     if (quoteOpen && (admission === 'passes_sampled_chain_checks' || !live)) {
       try {
@@ -346,6 +419,8 @@ export async function checkOffers({
     return {
       feed: new URL(feed).origin, miner: offer.miner, modelHash: offer.modelHash, slug, endpoint,
       signatureVerified: sdk ? true : null, nonceUnused, feeProfileMatches, maxTurnsAccepted, fresh,
+      signedPrecision: offer.precision, catalogPrecision: identity.catalogPrecision, modelIdentity: identity.status,
+      runtimeSupported, admissionBlockers, admissionUnknown,
       modelVerified: model?.verified ?? null, minerCalibration: miner?.calibration ?? null, minerRegistration: miner,
       indexerObservations: summarizeIndexerFacts(facts), admission, openFeeRaw,
       advertisedCapacityHint: Number.isSafeInteger(offer.capacityHint) ? offer.capacityHint : null,
@@ -358,10 +433,11 @@ export async function checkOffers({
         valueRaw: tariffEstimate?.toString() ?? null, gnBound: tariff.gnBound?.toString() ?? null,
         pricePerGnRaw: tariff.pricePerGnRaw?.toString() ?? null, priceSource: tariff.priceSource ?? null,
         gnPerPromptToken: tariff.gnPerPromptToken ?? null, gnPerCompletionToken: tariff.gnPerCompletionToken ?? null,
-        promptBytes, maxTokens,
+        promptBytes, maxTokens, envelope: tariff.envelope ?? null,
       },
-      // An upper bound when the tariff is known; otherwise only the signed floor, which may under-size the escrow.
-      estimatedEscrowKind: tariffEstimate !== null ? 'upper_bound' : 'signed_minimum_only',
+      // Conditional on the reference envelope when the tariff is known; otherwise only the signed floor,
+      // which may under-size the escrow. Neither is a guarantee for another request.
+      estimatedEscrowKind: tariffEstimate !== null ? 'conditional_envelope_bound' : 'signed_minimum_only',
       estimatedEscrowRaw: String(evaluation.escrow), ...evaluation, escrow: undefined,
     };
   }
@@ -435,24 +511,46 @@ export async function checkOffers({
     totalOffers: offers.length, rejected, conflictingNonces: conflicting.size, withinBudget,
     signaturesVerified: offers.filter(offer => offer.signatureVerified === true).length,
     passesSampledChainChecks: offers.filter(offer => offer.admission === 'passes_sampled_chain_checks').length,
-    failedPages: pages.filter(page => !page.rows).length,
+    failedPages: pages.reduce((sum, page) => sum + page.failedOffsets.length, 0),
+    pagesRequested: pages.reduce((sum, page) => sum + page.pagesRequested, 0),
+    pageBudget: MAX_PAGES, skippedTasks,
     pagesRead: pages.reduce((sum, page) => sum + (page.pagesRead ?? 0), 0),
     rowsScanned: pages.reduce((sum, page) => sum + (page.rows?.length ?? 0), 0),
     reportedTotal: pages.every(page => page.total !== null && page.total !== undefined)
       ? pages.reduce((sum, page) => sum + page.total, 0) : null,
     // Every unique row the scan found is ranked; only the first `limit` of them are verified.
     uniqueCandidates: selected.size,
-    scanComplete: pages.every(page => page.rows && page.hasMore === false),
+    scanComplete: !skippedTasks.length && pages.every(page => page.complete),
     selectionBasis: budget !== null ? 'within_budget_then_lowest_estimated_escrow' : 'lowest_estimated_escrow',
     tariffBasis: 'sdk_worst_case_turn_gn',
-    tariffKnown: offers.filter(offer => offer.tariff.kind === 'upper_bound').length,
-    partial: pages.some(page => page.hasMore !== false) || selected.size > limit || matchedHashes.length > 4,
+    tariffKnown: offers.filter(offer => offer.tariff.kind === 'envelope_bound').length,
+    partial: skippedTasks.length > 0 || pages.some(page => !page.complete) || selected.size > limit || matchedHashes.length > 4,
+    coverage: 'bounded_indexer_sample: absence from the sample does not establish absence from the market',
     budgetRaw: budget?.toString() ?? null, includesTransactionFees: false,
+    runtimeGate,
+    precisionMismatches: offers.filter(offer => offer.modelIdentity === 'precision_mismatch').length,
+    identityUnverified: offers.filter(offer => offer.modelIdentity === 'unverified').length,
   };
   if (unsafeEndpoints) add('OFFER_ENDPOINT_UNSAFE', 'warn', 'Ignored unsafe advertised miner endpoints',
     `${unsafeEndpoints} endpoint URL(s) failed public HTTPS validation.`);
   if (conflicting.size) add('OFFER_NONCE_CONFLICT', 'warn', 'Conflicting offers share a miner nonce',
     'Conflicting listings were omitted from the candidate sample.');
+  if (runtimeGate.status === 'unsupported') {
+    findings.push(finding({ code: 'OFFER_RUNTIME_UNSUPPORTED', category: 'offers', severity: 'warn', confidence: 'confirmed',
+      origin: 'compatibility', title: 'The live runtime is outside the bundled SDK qualification',
+      summary: `Runtime specVersion ${runtimeGate.specVersion} (transaction version ${runtimeGate.transactionVersion}) is not qualified by the bundled SDK (expected transaction version ${runtimeGate.expectedTransactionVersion}). No offer is admitted and no tariff is priced.`,
+      evidence: runtimeGate }));
+  }
+  if (data.offersSummary.precisionMismatches) {
+    add('OFFER_PRECISION_MISMATCH', 'warn', 'Signed offer precision differs from the trusted model identity',
+      `${data.offersSummary.precisionMismatches} offer(s) sign a precision other than the catalog identity's. The official client never opens such an offer, so they are blocked.`);
+  }
+  if (skippedTasks.length) {
+    findings.push(finding({ code: 'OFFER_SCAN_BUDGET_EXHAUSTED', category: 'offers', severity: 'info', confidence: 'confirmed',
+      origin: null, title: 'Some feed and model combinations were not read',
+      summary: `The ${MAX_PAGES}-page budget covers ${budgeted.length} of ${tasks.length} feed/model combination(s). The scan is partial.`,
+      evidence: { skippedTasks } }));
+  }
   if (pages.every(page => !page.rows)) {
     add('OFFER_FEEDS_UNAVAILABLE', 'warn', 'No offer feed could be read', 'Offer availability is unknown.',
       ['Retry the official mailbox or specify a trusted HTTPS feed.'], 'unknown');
@@ -471,7 +569,7 @@ export async function checkOffers({
     add('OFFER_SIGNED_MIN_BELOW_TARIFF', 'warn', 'A listed minimum falls below the one-turn tariff bound',
       `The escrow must also cover BasePerTurn + price x G_n, so the signed minimum alone under-sizes it. The bound uses the SDK worst-case G_n for ${promptBytes} prompt bytes and ${maxTokens} output tokens at the miner's published per-token rates.`, [], 'likely');
   }
-  const unknownTariff = offers.filter(offer => offer.tariff.kind !== 'upper_bound');
+  const unknownTariff = offers.filter(offer => offer.tariff.kind !== 'envelope_bound');
   if (offers.length && unknownTariff.length) {
     add('OFFER_TARIFF_UNKNOWN', 'info', `${unknownTariff.length} examined offer(s) have no tariff bound`,
       `Their estimated escrow is only the signed minimum, which can be too low. Reasons: ${[...new Set(unknownTariff.map(o => o.tariff.reason))].join(', ')}.`, [], 'confirmed');

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { getProfile } from '../src/profiles.mjs';
 import { createFixtureProvider, censusOffset, enumerateFromOffset, storageKeyHash } from '../src/chain.mjs';
-import { checkEscrow, classifyRecord } from '../src/checks/escrow.mjs';
+import { checkEscrow } from '../src/checks/escrow.mjs';
+import { classifyChannel } from '../src/channel-classify.mjs';
 import { redactReport } from '../src/redact.mjs';
 import { buildReport, exitCodeForReport } from '../src/model.mjs';
 
@@ -46,6 +47,7 @@ test('the census classifies every state and never sums escrow of Closed records'
   const census = result.data.escrowCensus;
   assert.equal(census.coverage.complete, true);
   assert.equal(census.coverage.recordsScanned, 7);
+  assert.equal(census.scope, 'complete_enumeration');
   const classes = census.classes;
   assert.equal(classes.open_timeout_eligible.count, 1);
   assert.equal(classes.pending_ack_expirable.count, 1);
@@ -53,26 +55,39 @@ test('the census classifies every state and never sums escrow of Closed records'
   assert.equal(classes.closed.count, 3);
   assert.equal(classes.closed.escrowRaw, null);
   assert.equal(classes.unrecognized.count, 1);
-  // 3.5 FLOP Open past deadline plus 0.186 FLOP expired force-open; the waiting force-open is held, not actionable.
+  // 3.5 FLOP Open past deadline plus 0.186 FLOP expired force-open; the waiting force-open is held, not past a deadline.
   assert.equal(census.observed.fullAgentRefund.escrowRaw, '3686000000000000000');
-  assert.equal(census.observed.actionableNow.escrowRaw, '3686000000000000000');
+  assert.equal(census.observed.deadlineConditionMet.escrowRaw, '3686000000000000000');
   assert.equal(census.lockedEscrowRaw, '7186000000000000000');
-  assert.equal(census.estimates, null);
   assert.equal(census.totalsBasis, 'observed_complete');
+  assert.equal(census.observedFloor, null);
   assert.equal(census.block.basis, 'finalized_head');
-  assert.deepEqual(census.largestActionable.map(row => row.recoveryCall),
+  assert.deepEqual(census.largestDeadlineMet.map(row => row.recoveryCall),
     ['computeChannel.timeout', 'computeChannel.expire_force_open']);
   assert.ok(result.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
-  const actionable = result.findings.find(f => f.code === 'ESCROW_ACTIONABLE_PAST_DEADLINE');
-  assert.equal(actionable.confidence, 'likely');
-  assert.equal(actionable.evidence.legacyCode, 'ESCROW_STUCK_RECOVERABLE');
+  const met = result.findings.find(f => f.code === 'ESCROW_PAST_DEADLINE_CONDITION');
+  assert.equal(met.evidence.legacyCode, 'ESCROW_ACTIONABLE_PAST_DEADLINE');
+  assert.match(met.summary, /not an authorization/);
   assert.ok(result.findings.some(f => f.code === 'ESCROW_STATE_UNRECOGNIZED'));
+});
+
+test('no statistical extrapolation survives in the census contract', async () => {
+  for (const maxRecords of [6, 10_000]) {
+    const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords });
+    const json = JSON.stringify(result, (key, value) => typeof value === 'bigint' ? value.toString() : value);
+    for (const banned of ['estimates', 'standardError', 'interval95', 'lower95', 'confidence95', 'unbiased',
+      'thresholdRank', 'sampledKeySpaceFraction', 'zeroObservationUpper95Count', 'Statistical estimate', 'uniform sample']) {
+      assert.ok(!json.includes(banned), `${banned} at maxRecords ${maxRecords}`);
+    }
+  }
 });
 
 test('settlement, disputes, escalations, extensions and forward channels follow their own release paths', async () => {
   const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }) });
   const { classes, observed } = result.data.escrowCensus;
-  assert.equal(classes.settling_finalize_eligible.count, 2);
+  // a1: 4 FLOP escrow, 1 FLOP tariff. a2: a 9 FLOP tariff against 4 FLOP escrow is contradictory, never capped.
+  assert.equal(classes.settling_finalize_eligible.count, 1);
+  assert.equal(classes.settling_state_contradictory.count, 1);
   assert.equal(classes.settling_challenge.count, 1);
   assert.equal(classes.settling_tariff_unknown.count, 1);
   assert.equal(classes.disputed_timeout_resolvable.count, 1);
@@ -80,30 +95,100 @@ test('settlement, disputes, escalations, extensions and forward channels follow 
   assert.equal(classes.toploc_escalation_expirable.count, 1);
   assert.equal(classes.open_forward.count, 1);
   assert.equal(classes.open_timeout_eligible.count, 1);
-  // a1 pays 1 FLOP of 4 to the miner; a2's tariff of 9 FLOP is capped at its 4 FLOP escrow.
-  assert.equal(observed.settlementPayable.minerPayableRaw, String(5n * FLOP));
-  assert.equal(observed.settlementPayable.agentRemainderRaw, String(3n * FLOP));
-  assert.equal(observed.settlementPayable.agentRemainderKind, 'upper_bound_before_refund_penalty');
+  assert.equal(observed.settlementPayable.tariffGrossRaw, String(FLOP));
+  assert.equal(observed.settlementPayable.tariffKind, 'gross_posted_tariff');
+  assert.equal(observed.settlementPayable.unusedEscrowGrossRaw, String(3n * FLOP));
+  assert.equal(observed.settlementPayable.unusedEscrowKind, 'gross_before_refund_penalty');
+  assert.equal(observed.settlementPayable.escrowRaw, String(4n * FLOP));
   // Full refunds: the plain timeout, the expired force-open and the expired escalation.
   assert.equal(observed.fullAgentRefund.escrowRaw, String(7n * FLOP + 186n * 10n ** 15n));
   assert.equal(observed.disputed.count, 1);
-  assert.equal(observed.otherUnverified.count, 3);
+  assert.equal(observed.otherUnverified.count, 4);
   assert.ok(result.findings.some(f => f.code === 'ESCROW_DISPUTED_OR_FROZEN'));
   assert.ok(result.findings.some(f => f.code === 'ESCROW_PAYOUT_UNVERIFIED'));
-  assert.equal(result.data.escrowCensus.actionabilityBasis, 'deadline_guards_with_gating_maps');
+  assert.ok(result.findings.some(f => f.code === 'ESCROW_STATE_CONTRADICTORY'));
+  assert.equal(result.data.escrowCensus.actionabilityBasis, 'deadline_conditions_with_all_gates_read');
 });
 
-test('deadline comparisons follow the SDK guards at the boundary block', () => {
-  const row = (over) => ({ channelId: id('cc'), state: 'Open', openedAt: 100n, maxDuration: 50n, escrow: 1n,
+test('review counterexample: 10 FLOP escrow and a 4 FLOP tariff report a gross tariff, not a net miner payment', () => {
+  const row = { channelId: id('dd'), state: 'Settling', openedAt: 1n, maxDuration: 5n, escrow: 10n * FLOP, challengeEnd: 10n, ackDeadline: null };
+  const absent = { status: 'absent' };
+  const gates = { toplocEscalations: absent, disputes: absent, forwardPositions: absent, challengeWindowExtensions: absent,
+    settlementTariffPay: { status: 'present', value: 4n * FLOP } };
+  const c = classifyChannel(row, 20n, gates);
+  assert.equal(c.cls, 'settling_finalize_eligible');
+  assert.equal(c.tariffGross, 4n * FLOP);
+  assert.equal(c.unusedEscrowGross, 6n * FLOP);
+  const over = classifyChannel({ ...row, escrow: 4n * FLOP }, 20n, { ...gates, settlementTariffPay: { status: 'present', value: 9n * FLOP } });
+  assert.equal(over.cls, 'settling_state_contradictory');
+  assert.equal(over.bucket, 'other_unverified');
+  assert.equal(over.unusedEscrowGross, undefined);
+});
+
+test('deadline conditions follow the SDK guards at the boundary block', () => {
+  const absent = { status: 'absent' };
+  const gates = { toplocEscalations: absent, disputes: absent, forwardPositions: absent, challengeWindowExtensions: absent,
+    settlementTariffPay: { status: 'present', value: 0n } };
+  const row = over => ({ channelId: id('cc'), state: 'Open', openedAt: 100n, maxDuration: 50n, escrow: 1n,
     challengeEnd: null, ackDeadline: null, ...over });
-  const aux = {};
-  assert.equal(classifyRecord(row({}), 150n, aux).cls, 'open_active');
-  assert.equal(classifyRecord(row({}), 151n, aux).cls, 'open_timeout_eligible');
-  assert.equal(classifyRecord(row({ state: 'PendingAck', ackDeadline: 120n }), 120n, aux).cls, 'pending_ack_waiting');
-  assert.equal(classifyRecord(row({ state: 'PendingAck', ackDeadline: 120n }), 121n, aux).cls, 'pending_ack_expirable');
-  const tariff = { settlementTariffPay: { entries: new Map([[id('cc'), 0n]]) } };
-  assert.equal(classifyRecord(row({ state: 'Settling', challengeEnd: 200n }), 199n, tariff).cls, 'settling_challenge');
-  assert.equal(classifyRecord(row({ state: 'Settling', challengeEnd: 200n }), 200n, tariff).cls, 'settling_finalize_eligible');
+  assert.equal(classifyChannel(row({}), 150n, gates).cls, 'open_active');
+  assert.equal(classifyChannel(row({}), 151n, gates).cls, 'open_timeout_eligible');
+  assert.equal(classifyChannel(row({ state: 'PendingAck', ackDeadline: 120n }), 120n, gates).cls, 'pending_ack_waiting');
+  assert.equal(classifyChannel(row({ state: 'PendingAck', ackDeadline: 120n }), 121n, gates).cls, 'pending_ack_expirable');
+  assert.equal(classifyChannel(row({ state: 'Settling', challengeEnd: 200n }), 199n, gates).cls, 'settling_challenge');
+  // finalize at block == challengeEnd: SDK oldChannelAction uses >=.
+  const equal = classifyChannel(row({ state: 'Settling', challengeEnd: 200n }), 200n, gates);
+  assert.equal(equal.cls, 'settling_finalize_eligible');
+  assert.equal(equal.deadlineRule, 'B >= challengeEnd');
+  // Dispute and escalation expiry stay strict.
+  const disputed = { ...gates, disputes: { status: 'present', value: { respondBy: 300n, awaiting: 'miner' } } };
+  assert.equal(classifyChannel(row({}), 300n, disputed).cls, 'disputed_pending');
+  assert.equal(classifyChannel(row({}), 301n, disputed).cls, 'disputed_timeout_resolvable');
+});
+
+test('review counterexample: an unread disputes gate never turns disputed escrow into a full refund', async () => {
+  // One 9 FLOP Open channel at B=10, openedAt=1, maxDuration=1, with a dispute until respondBy=100.
+  const base = () => {
+    const data = structuredClone(fixture);
+    data.chain.finalizedNumber = '10';
+    data.channels = { [id('d9')]: { ...fixture.channels[id('11')], state: 'Open', openedAt: '1', maxDuration: '1', escrow: String(9n * FLOP) } };
+    data.census = { auxiliary: { disputes: { [id('d9')]: { respondBy: '100', awaiting: 'miner' } } } };
+    return data;
+  };
+  const run = async data => (await checkEscrow({ provider: createFixtureProvider(data, { profile }) }));
+  const known = await run(base());
+  assert.equal(known.data.escrowCensus.observed.disputed.escrowRaw, String(9n * FLOP));
+  assert.equal(known.data.escrowCensus.observed.deadlineConditionMet.count, 0);
+
+  // The map and every lookup are unavailable: the 9 FLOP are unverified, never a refund.
+  const missing = base();
+  missing.census.unavailableMaps = ['disputes'];
+  const unread = await run(missing);
+  const o = unread.data.escrowCensus.observed;
+  assert.equal(o.fullAgentRefund.count, 0);
+  assert.equal(o.deadlineConditionMet.count, 0);
+  assert.equal(o.gatesUnverified.escrowRaw, String(9n * FLOP));
+  assert.equal(o.otherUnverified.escrowRaw, String(9n * FLOP));
+  assert.equal(o.lockedEscrowRaw ?? unread.data.escrowCensus.lockedEscrowRaw, String(9n * FLOP));
+  assert.equal(unread.data.escrowCensus.actionabilityBasis, 'some_gates_unverified');
+  assert.ok(unread.findings.some(f => f.code === 'ESCROW_GATING_MAPS_INCOMPLETE' && f.origin === 'compatibility'));
+  assert.ok(!unread.findings.some(f => f.code === 'ESCROW_PAST_DEADLINE_CONDITION'));
+  assert.equal(redactReport({ ...unread, recommendations: [] }).data.escrowCensus.actionabilityBasis, 'some_gates_unverified');
+
+  // A truncated or failed map is completed with per-ID lookups at the same block.
+  for (const status of ['truncated', 'failed']) {
+    const partial = base();
+    partial.census.mapStatus = { disputes: status };
+    const resolved = await run(partial);
+    assert.equal(resolved.data.escrowCensus.observed.disputed.escrowRaw, String(9n * FLOP), status);
+    assert.equal(resolved.data.escrowCensus.gateLookups.resolved, 1);
+    assert.ok(resolved.findings.some(f => f.code === 'ESCROW_GATES_READ_PER_ID'));
+    // ...and when the lookups fail too, the record stays unverified.
+    partial.census.lookupStatus = { disputes: 'failed' };
+    const failed = await run(partial);
+    assert.equal(failed.data.escrowCensus.observed.gatesUnverified.count, 1, status);
+    assert.equal(failed.data.escrowCensus.observed.fullAgentRefund.count, 0, status);
+  }
 });
 
 test('a pinned block is verified by hash and reproduces the census at that block', async () => {
@@ -117,7 +202,7 @@ test('a pinned block is verified by hash and reproduces the census at that block
   assert.equal(census.classes.disputed_pending.count, 1);
   assert.equal(census.classes.pending_ack_waiting.count, 1);
   assert.equal(census.classes.pending_ack_expirable.count, 1);
-  // a3's window (560500) and a1's (559000) differ at this block: only a1, a4 and a6 have passed theirs.
+  // a3's window (560500) and a2's (560000) are still open at this block.
   assert.equal(census.classes.settling_challenge.count, 2);
   assert.equal(census.coverage.offset, '0x' + censusOffset('0x' + '59'.repeat(32)).toString(16).padStart(32, '0'));
   const again = await run({ atHash: '0x' + '59'.repeat(32) });
@@ -141,22 +226,19 @@ test('a wrong hash, an unfinalized block and pruned state are reported distinctl
   assert.equal(exitCodeForReport(buildReport({ command: 'escrow', network: 'testnet', ...pruned })), 3);
 });
 
-test('a bounded census is a labelled sample: observed lower bounds plus separate estimates', async () => {
+test('a bounded census reports only what it read, with deterministic floors', async () => {
   const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords: 6 });
   const census = result.data.escrowCensus;
   assert.equal(census.coverage.complete, false);
-  assert.equal(census.totalsBasis, 'observed_lower_bound');
-  const e = census.estimates;
-  assert.equal(e.available, true);
-  assert.equal(e.method, 'bottom_k_rank_conditioning_horvitz_thompson');
-  assert.ok(e.sampledKeySpaceFraction > 0 && e.sampledKeySpaceFraction < 1);
-  // Six records sampled: the estimate scales by 1/tau exactly, and its lower bound never falls below the observation.
-  assert.equal(e.totalRecords.observedRaw, '6');
-  assert.ok(BigInt(e.lockedEscrow.lower95OneSidedRaw) >= BigInt(census.lockedEscrowRaw));
-  assert.equal(e.lockedEscrow.interval95Raw, null);
-  assert.equal(e.lockedEscrow.intervalBasis, 'too_few_nonzero_observations');
+  assert.equal(census.scope, 'bounded_partial_enumeration');
+  assert.equal(census.totalsBasis, 'observed_partial');
+  assert.equal(census.coverage.method, 'deterministic_bounded_enumeration');
+  assert.match(census.coverage.interpretation, /not a statistical sample/);
+  assert.equal(census.observedFloor.kind, 'deterministic_lower_floor');
+  assert.match(census.observedFloor.note, /not a confidence bound/);
+  assert.equal(census.coverage.recordsScanned, 6);
   const summary = result.findings.find(f => f.code === 'ESCROW_CENSUS_PARTIAL').summary;
-  assert.ok(summary.indexOf('Observed:') < summary.indexOf('Statistical estimate, not an observation:'));
+  assert.match(summary, /not a network-wide estimate/);
 });
 
 test('the walk from the offset wraps around the key space and visits every key once', async () => {
@@ -172,7 +254,6 @@ test('the walk from the offset wraps around the key space and visits every key o
     assert.equal(part.records.length, 30);
     const ranks = part.records.map(row => (storageKeyHash(row.key) - offset + (1n << 128n)) % (1n << 128n));
     assert.deepEqual(ranks, [...ranks].sort((a, b) => a < b ? -1 : a > b ? 1 : 0));
-    assert.ok(part.threshold > ranks.at(-1));
   }
   const exact = await enumerateFromOffset({ page, prefixHex: prefix, offset: 5n, maxRecords: 40, pageSize: 7 });
   assert.equal(exact.complete, true);
@@ -182,13 +263,13 @@ test('zero eligible channels and the shareable projection are handled', async ()
   const data = structuredClone(fixture);
   for (const key of Object.keys(data.channels)) if (data.channels[key].state !== 'Closed') delete data.channels[key];
   const result = await checkEscrow({ provider: createFixtureProvider(data, { profile }) });
-  assert.equal(result.data.escrowCensus.observed.actionableNow.count, 0);
+  assert.equal(result.data.escrowCensus.observed.deadlineConditionMet.count, 0);
   assert.equal(result.data.escrowCensus.lockedEscrowRaw, '0');
-  assert.ok(!result.findings.some(f => f.code === 'ESCROW_ACTIONABLE_PAST_DEADLINE'));
+  assert.ok(!result.findings.some(f => f.code === 'ESCROW_PAST_DEADLINE_CONDITION'));
   const shared = redactReport({ ...result, recommendations: [] });
   assert.deepEqual(Object.keys(shared.data.escrowCensus).sort(),
-    ['actionableNowCount', 'actionableNowEscrowFlop', 'disputedEscrowFlop', 'finalizedBlock', 'fullRefundEligibleEscrowFlop',
-      'lockedEscrowFlop', 'settlementMinerPayableFlop', 'totalsBasis']);
+    ['actionabilityBasis', 'deadlineConditionMetCount', 'deadlineConditionMetEscrowFlop', 'disputedEscrowFlop', 'finalizedBlock',
+      'fullAgentRefundEscrowFlop', 'lockedEscrowFlop', 'otherUnverifiedEscrowFlop', 'scope', 'settlementTariffGrossFlop', 'totalsBasis']);
 });
 
 test('the census reports a read failure instead of empty totals', async () => {
@@ -198,12 +279,4 @@ test('the census reports a read failure instead of empty totals', async () => {
   assert.equal(result.data.escrowCensus, undefined);
   assert.match(result.errors[0].message, /read budget/);
   assert.equal(result.errors[0].origin, 'local_implementation');
-});
-
-test('missing gating maps downgrade actionability instead of passing silently', async () => {
-  const data = settlementFixture();
-  data.census.unavailableMaps = ['disputes'];
-  const result = await checkEscrow({ provider: createFixtureProvider(data, { profile }) });
-  assert.equal(result.data.escrowCensus.actionabilityBasis, 'deadline_guards_gating_maps_incomplete');
-  assert.ok(result.findings.some(f => f.code === 'ESCROW_GATING_MAPS_INCOMPLETE' && f.origin === 'compatibility'));
 });

@@ -5,16 +5,22 @@ import { DIRECT_SESSION_VOCABULARY } from './checks/diagnose.mjs';
 // Block heights tied to one channel (its closing block, a deadline of the most overdue channel) are
 // quasi-identifiers: with the outcome, a block explorer finds the channel. They never cross. Block
 // references of the chain head and of an aggregate census stay, because they make a report reproducible.
+//
+// Redaction is not anonymity. Public chain values remain public: a census over few records, or a
+// bucket that holds one channel, discloses that channel's escrow, and a block reference with an amount
+// can be matched against public state.
 const metrics = {
   chain: ['finalizedNumber', 'bestNumber', 'finalityLagBlocks', 'specVersion', 'transactionVersion'],
   feeMultiplier: ['sampleCount', 'requestedSamples', 'min', 'max', 'median', 'medianRaw'],
   feeQuote: ['raw', 'flop', 'illustrative'],
   faucet: ['agentLaneReady', 'signerMatches'],
-  offersSummary: ['totalOffers', 'rejected', 'withinBudget', 'failedPages', 'partial',
-    'signaturesVerified', 'passesSampledChainChecks', 'conflictingNonces', 'pagesRead', 'rowsScanned', 'tariffKnown', 'scanComplete'],
-  preflight: ['chainBlocked', 'mode', 'status', 'feeCongestion', 'cheapestTotalKind'],
-  escrowCensus: ['finalizedBlock', 'totalsBasis', 'lockedEscrowFlop', 'actionableNowCount', 'actionableNowEscrowFlop',
-    'fullRefundEligibleEscrowFlop', 'settlementMinerPayableFlop', 'disputedEscrowFlop'],
+  offersSummary: ['totalOffers', 'rejected', 'withinBudget', 'failedPages', 'partial', 'pagesRequested', 'pageBudget',
+    'signaturesVerified', 'passesSampledChainChecks', 'conflictingNonces', 'pagesRead', 'rowsScanned', 'tariffKnown', 'scanComplete',
+    'precisionMismatches', 'identityUnverified'],
+  preflight: ['chainBlocked', 'mode', 'status', 'feeCongestion', 'cheapestTotalKind', 'spendAuthorization'],
+  escrowCensus: ['finalizedBlock', 'scope', 'totalsBasis', 'actionabilityBasis', 'lockedEscrowFlop', 'deadlineConditionMetCount',
+    'deadlineConditionMetEscrowFlop', 'fullAgentRefundEscrowFlop', 'settlementTariffGrossFlop', 'disputedEscrowFlop',
+    'otherUnverifiedEscrowFlop'],
   runtime: ['specVersion', 'transactionVersion', 'expectedTransactionVersion'],
   terminalProof: ['outcome', 'paid', 'cooperative', 'authenticatedFinality', 'stateInclusionVerified',
     'receiptSignatureVerified'],
@@ -42,10 +48,13 @@ const enums = {
     'toploc_fraud_upheld'],
   'voucherCampaign.status': ['active', 'expired', 'closed', 'never_enabled'],
   'preflight.mode': ['wallet', 'estimate'],
-  'preflight.status': ['blocked', 'estimated', 'estimated_affordable', 'inconclusive'],
+  'preflight.status': ['blocked', 'scenario_estimated', 'scenario_within_wallet', 'inconclusive'],
   'preflight.feeCongestion': ['normal', 'elevated', 'high'],
-  'preflight.cheapestTotalKind': ['upper_bound', 'lower_bound', 'unknown'],
-  'escrowCensus.totalsBasis': ['observed_complete', 'observed_lower_bound'],
+  'preflight.cheapestTotalKind': ['scenario_estimate', 'unknown'],
+  'preflight.spendAuthorization': ['none'],
+  'escrowCensus.scope': ['complete_enumeration', 'bounded_partial_enumeration'],
+  'escrowCensus.totalsBasis': ['observed_complete', 'observed_partial'],
+  'escrowCensus.actionabilityBasis': ['deadline_conditions_with_all_gates_read', 'some_gates_unverified'],
 };
 
 export function redactReport(report) {

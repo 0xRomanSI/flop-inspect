@@ -158,7 +158,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     const ageMs = now - snapshot.timestampMs;
     if (ageMs > 120_000) {
       findings.push(finding({
-        code: 'HEAD_TIMESTAMP_STALE', origin: 'upstream',
+        code: 'HEAD_TIMESTAMP_STALE', origin: 'unknown',
         category: 'network',
         severity: 'fail',
         confidence: 'likely',
@@ -169,7 +169,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
       }));
     } else if (ageMs > 40_000) {
       findings.push(finding({
-        code: 'HEAD_TIMESTAMP_LAGGING', origin: 'upstream',
+        code: 'HEAD_TIMESTAMP_LAGGING', origin: 'unknown',
         category: 'network',
         severity: 'warn',
         confidence: 'likely',

@@ -43,7 +43,15 @@ export async function openRpc(rpcUrl, options = {}) {
     const job = pending.get(response?.id);
     if (!job) return;
     if (response.jsonrpc !== '2.0' || !Object.hasOwn(response, 'result')) {
-      job.finish(new TransportReadError('RPC refused the read or returned invalid data', 'RPC_READ_REJECTED'));
+      const error = new TransportReadError('RPC refused the read or returned invalid data', 'RPC_READ_REJECTED');
+      // Keep the node's own error code and a bounded, printable message so a caller can tell a
+      // definitive answer (pruned state, unknown block) from other refusals. Never a cause by itself.
+      if (response.error && typeof response.error === 'object') {
+        error.rpcErrorCode = Number.isSafeInteger(response.error.code) ? response.error.code : null;
+        error.rpcErrorMessage = typeof response.error.message === 'string'
+          ? response.error.message.replace(/[^\x20-\x7e]/g, ' ').slice(0, 240) : null;
+      }
+      job.finish(error);
     } else {
       job.finish(null, response.result);
     }

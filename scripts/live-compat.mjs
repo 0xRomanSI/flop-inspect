@@ -76,10 +76,11 @@ const pre = estimate.data.preflight;
 assert.equal(pre?.mode, 'estimate');
 assert.equal(pre.address, null);
 assert.equal(pre.spendableRaw, null, 'estimate must not read a wallet');
-assert.ok(['blocked', 'estimated', 'inconclusive'].includes(pre.status), `Unexpected estimate status ${pre.status}`);
-assert.ok(pre.cheapestTotalKind === null || ['upper_bound', 'lower_bound'].includes(pre.cheapestTotalKind));
+assert.ok(['blocked', 'scenario_estimated', 'inconclusive'].includes(pre.status), `Unexpected estimate status ${pre.status}`);
+assert.equal(pre.spendAuthorization, 'none');
+assert.ok(pre.cheapestTotalKind === null || pre.cheapestTotalKind === 'scenario_estimate');
 assert.ok(pre.candidates.length <= 12, 'More than 12 estimate candidates');
-assert.ok(pre.candidates.every(row => ['upper_bound', 'lower_bound', 'unknown'].includes(row.totalKind)));
+assert.ok(pre.candidates.every(row => ['scenario_estimate', 'unknown'].includes(row.totalKind)));
 assert.ok(estimate.findings.some(f => f.code.startsWith('PREFLIGHT_')), 'No estimate finding');
 
 const maxRecords = 500;
@@ -88,28 +89,19 @@ const census = escrow.data.escrowCensus;
 assert.equal(census?.evidenceBasis, 'rpc_observation');
 assert.match(census.finalizedBlock, /^\d+$/);
 assert.ok(census.coverage.recordsScanned <= maxRecords, 'Census read past --max-records');
-assert.equal(census.totalsBasis, census.coverage.complete ? 'observed_complete' : 'observed_lower_bound');
+assert.equal(escrow.dataContract, 2);
+assert.equal(census.totalsBasis, census.coverage.complete ? 'observed_complete' : 'observed_partial');
+assert.equal(census.coverage.method, 'deterministic_bounded_enumeration');
+assert.equal(census.estimates, undefined, 'v0.5.0 reports no extrapolation');
 assert.match(census.lockedEscrowRaw, /^\d+$/);
 assert.match(census.block.hash ?? '', /^0x[0-9a-f]{64}$/, 'Census block hash missing');
 assert.equal(census.block.basis, 'finalized_head');
 assert.match(census.coverage.offset ?? '', /^0x[0-9a-f]{32}$/, 'Census offset missing');
-const actionable = BigInt(census.observed.actionableNow.escrowRaw);
-assert.ok(actionable <= BigInt(census.lockedEscrowRaw), 'Actionable exceeds locked escrow');
-assert.ok(BigInt(census.observed.fullAgentRefund.escrowRaw) <= actionable, 'Full-refund escrow exceeds actionable escrow');
-assert.ok(Object.values(census.auxiliaryMaps).every(map => ['complete', 'truncated', 'unavailable'].includes(map.status)));
-if (census.coverage.complete) {
-  assert.equal(census.estimates, null, 'A complete census must not estimate');
-  assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
-} else {
-  assert.ok(escrow.findings.some(f => f.code === 'ESCROW_CENSUS_PARTIAL'));
-  if (census.estimates?.available) {
-    assert.equal(census.estimates.method, 'bottom_k_rank_conditioning_horvitz_thompson');
-    assert.ok(census.estimates.sampledKeySpaceFraction > 0 && census.estimates.sampledKeySpaceFraction < 1);
-    const locked = census.estimates.lockedEscrow;
-    assert.ok(BigInt(locked.lower95OneSidedRaw) >= BigInt(census.lockedEscrowRaw), 'Lower bound below the observation');
-    assert.ok(BigInt(locked.lower95OneSidedRaw) <= BigInt(locked.estimateRaw));
-  }
-}
+const met = BigInt(census.observed.deadlineConditionMet.escrowRaw);
+assert.ok(met <= BigInt(census.lockedEscrowRaw), 'Deadline-met escrow exceeds locked escrow');
+assert.ok(BigInt(census.observed.fullAgentRefund.escrowRaw) <= met, 'Full-refund escrow exceeds deadline-met escrow');
+assert.ok(Object.values(census.auxiliaryMaps).every(map => ['complete', 'truncated', 'unavailable', 'failed'].includes(map.status)));
+assert.ok(escrow.findings.some(f => f.code === (census.coverage.complete ? 'ESCROW_CENSUS_COMPLETE' : 'ESCROW_CENSUS_PARTIAL')));
 assert.ok(!escrow.findings.some(f => f.code === 'ESCROW_STATE_UNRECOGNIZED'), 'Unknown ComputeChannel state in live data');
 
 console.log(`${network}: finalized runtime ${report.data.runtime.specVersion}, fee, faucet, wallet, campaign, channel, estimate and escrow reads passed`);

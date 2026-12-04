@@ -5,7 +5,7 @@ import { buildReport, exitCodeForReport } from '../src/model.mjs';
 
 const wallet = (spendable = 100n, free = spendable) => ({ getWalletState: async () => ({ spendable, free }),
   getExistentialDeposit: async () => 10n });
-const offer = (over = {}) => ({ estimatedEscrowRaw: '50', openFeeRaw: '10', tariff: { kind: 'upper_bound' },
+const offer = (over = {}) => ({ estimatedEscrowRaw: '50', openFeeRaw: '10', tariff: { kind: 'envelope_bound' },
   admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified', ...over });
 const exit = result => exitCodeForReport(buildReport({ command: 'preflight', network: 'testnet', ...result }));
 
@@ -62,7 +62,7 @@ test('a genuinely affordable candidate is reported among rejected ones, cheapest
     offer({ estimatedEscrowRaw: '40', slug: 'a' })];
   const result = await assessPreflight({ provider: wallet(), address: 'sample', offers, budgetFlop: '0.0000000000000001' });
   const pre = result.data.preflight;
-  assert.equal(pre.status, 'estimated_affordable');
+  assert.equal(pre.status, 'scenario_within_wallet');
   assert.equal(pre.cheapestTotalRaw, '50');
   assert.deepEqual([pre.qualifiedCount, pre.rejectedCount, pre.unresolvedCount], [2, 1, 0]);
   assert.equal(exit(result), 0);
@@ -71,7 +71,7 @@ test('a genuinely affordable candidate is reported among rejected ones, cheapest
 test('estimate mode honours the budget when choosing the cheapest candidate', async () => {
   const offers = [offer({ estimatedEscrowRaw: '500' }), offer({ estimatedEscrowRaw: '40' })];
   const within = await assessPreflight({ provider: {}, offers, budgetFlop: '0.0000000000000001' });
-  assert.equal(within.data.preflight.status, 'estimated');
+  assert.equal(within.data.preflight.status, 'scenario_estimated');
   assert.equal(within.data.preflight.cheapestTotalRaw, '50');
   const over = await assessPreflight({ provider: {}, offers, budgetFlop: '0.00000000000000003' });
   assert.equal(over.data.preflight.status, 'blocked');

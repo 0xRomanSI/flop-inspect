@@ -25,21 +25,29 @@ test('an unrecognized chain-provided state never crosses the shareable boundary'
 
 test('shareable reports keep estimate status and census aggregates but not channel rows', () => {
   const out = redactReport(report({
-    preflight: { mode: 'estimate', status: 'estimated', feeCongestion: 'high', cheapestTotalKind: 'upper_bound',
-      chainBlocked: false, address: null, candidates: [{ miner: '5EB8LxedQnjXWYWqFdpnpZPHXvZUAQsTeWW1oT1ngrwE5mYj' }] },
-    escrowCensus: { finalizedBlock: '763267', totalsBasis: 'observed_lower_bound', lockedEscrowFlop: '59134.5',
-      actionableNowCount: 11381, actionableNowEscrowFlop: '71573.25', fullRefundDistinctAgents: 40, maxBlocksOverdue: '120000',
-      finalizedHash: '0x' + 'ef'.repeat(32), largestRecoverable: [{ channelId: '0x' + 'ab'.repeat(32) }] },
+    preflight: { mode: 'estimate', status: 'scenario_estimated', feeCongestion: 'high', cheapestTotalKind: 'scenario_estimate',
+      spendAuthorization: 'none', chainBlocked: false, address: null,
+      candidates: [{ miner: '5EB8LxedQnjXWYWqFdpnpZPHXvZUAQsTeWW1oT1ngrwE5mYj' }] },
+    escrowCensus: { finalizedBlock: '763267', scope: 'bounded_partial_enumeration', totalsBasis: 'observed_partial',
+      actionabilityBasis: 'some_gates_unverified', lockedEscrowFlop: '59134.5',
+      deadlineConditionMetCount: 11381, deadlineConditionMetEscrowFlop: '71573.25', fullRefundDistinctAgents: 40, maxBlocksOverdue: '120000',
+      finalizedHash: '0x' + 'ef'.repeat(32), largestDeadlineMet: [{ channelId: '0x' + 'ab'.repeat(32) }] },
   }));
-  assert.deepEqual(out.data.preflight, { chainBlocked: false, mode: 'estimate', status: 'estimated',
-    feeCongestion: 'high', cheapestTotalKind: 'upper_bound' });
-  // The aggregate census block stays for reproducibility; the most overdue channel's age does not.
-  assert.deepEqual(out.data.escrowCensus, { finalizedBlock: '763267', totalsBasis: 'observed_lower_bound', lockedEscrowFlop: '59134.5',
-    actionableNowCount: 11381, actionableNowEscrowFlop: '71573.25' });
+  assert.deepEqual(out.data.preflight, { chainBlocked: false, mode: 'estimate', status: 'scenario_estimated',
+    feeCongestion: 'high', cheapestTotalKind: 'scenario_estimate', spendAuthorization: 'none' });
+  // The aggregate census block and its evidence basis stay; the most overdue channel's age does not.
+  assert.deepEqual(out.data.escrowCensus, { finalizedBlock: '763267', scope: 'bounded_partial_enumeration',
+    totalsBasis: 'observed_partial', actionabilityBasis: 'some_gates_unverified', lockedEscrowFlop: '59134.5',
+    deadlineConditionMetCount: 11381, deadlineConditionMetEscrowFlop: '71573.25' });
   const bad = redactReport(report({ preflight: { mode: 'wallet<x>', status: 'ok' },
     escrowCensus: { totalsBasis: 'network_total' } }));
   assert.equal(bad.data.preflight, undefined);
   assert.equal(bad.data.escrowCensus, undefined);
+  // 0.4.x values never pass as current ones.
+  const old = redactReport(report({ preflight: { status: 'estimated_affordable', cheapestTotalKind: 'upper_bound' },
+    escrowCensus: { totalsBasis: 'observed_lower_bound' } }));
+  assert.equal(old.data.preflight, undefined);
+  assert.equal(old.data.escrowCensus, undefined);
 });
 
 test('no channel-specific block height crosses the shareable boundary', () => {

@@ -89,7 +89,7 @@ test('replay: an unrecorded request fails instead of passing silently', async ()
   assert.ok(result.errors.some(e => e.fatal));
 });
 
-test('replay: offers are ranked and priced with the SDK worst-case bound from the real catalog', async () => {
+test('replay: offers are ranked and priced with the SDK envelope bound from the real catalog', async () => {
   const { provider, replay } = replayProvider();
   const result = await checkOffers({ provider, profile, ...REFERENCE_OFFERS, nowMs: capture.meta.capturedAtMs });
   assert.deepEqual(replay.misses, []);
@@ -97,7 +97,8 @@ test('replay: offers are ranked and priced with the SDK worst-case bound from th
   const offers = result.data.offers;
   assert.ok(offers.length > 0);
   assert.ok(offers.every(offer => offer.signatureVerified === true));
-  assert.ok(offers.every(offer => offer.tariff.kind === 'upper_bound' && offer.tariff.basis === 'sdk_worst_case_turn_gn'));
+  assert.ok(offers.every(offer => offer.tariff.kind === 'envelope_bound' && offer.tariff.basis === 'sdk_worst_case_turn_gn'
+    && offer.tariff.envelope.scope === 'this serialized request only'));
   // Real per-token rates are model-specific and far below the v0.3.0 constant of 1000 G_n per byte.
   assert.ok(offers.every(offer => Number(offer.tariff.gnPerPromptToken) > 0 && Number(offer.tariff.gnPerPromptToken) < 1000));
   const escrows = offers.map(offer => BigInt(offer.estimatedEscrowRaw));
@@ -110,14 +111,15 @@ test('replay: offers are ranked and priced with the SDK worst-case bound from th
   assert.ok(result.data.offersSummary.rowsScanned >= offers.length);
 });
 
-test('replay: the wallet-independent estimate reports an upper-bound total', async () => {
+test('replay: the wallet-independent estimate reports a scenario total, never a spend authorization', async () => {
   const { provider } = replayProvider();
   const offers = await checkOffers({ provider, profile, ...REFERENCE_OFFERS, nowMs: capture.meta.capturedAtMs });
   const network = await checkNetwork({ provider, profile, now: capture.meta.capturedAtMs, light: true, includeServices: false });
   const estimate = await assessPreflight({ provider, offers: offers.data.offers, networkFindings: network.findings });
   assert.equal(estimate.data.preflight.mode, 'estimate');
   assert.notEqual(estimate.data.preflight.status, 'blocked');
-  if (estimate.data.preflight.cheapestTotalRaw) assert.equal(estimate.data.preflight.cheapestTotalKind, 'upper_bound');
+  if (estimate.data.preflight.cheapestTotalRaw) assert.equal(estimate.data.preflight.cheapestTotalKind, 'scenario_estimate');
+  assert.equal(estimate.data.preflight.spendAuthorization, 'none');
 });
 
 test('replay: a pinned-block escrow census is reproducible from the block reference', async () => {
@@ -127,18 +129,27 @@ test('replay: a pinned-block escrow census is reproducible from the block refere
   const census = result.data.escrowCensus;
   assert.deepEqual([census.block.number, census.block.basis, census.block.hashVerified], ['770000', 'pinned_block', true]);
   assert.match(census.block.hash, /^0x[0-9a-f]{64}$/);
-  // The sampling offset is a function of the block hash alone.
+  assert.equal(census.block.hash, '0xe3bbba57022bfe05ada643f58c22f704c1db6904692cff7a24e4c2039a0d2c60');
+  // The enumeration offset is a function of the block hash alone.
+  assert.equal(census.coverage.offset, '0xa468dc64de5271056e50757af629c41f');
   assert.equal(census.coverage.offset, '0x' + censusOffset(census.block.hash).toString(16).padStart(32, '0'));
   assert.equal(census.coverage.recordsScanned, 500);
   assert.equal(census.coverage.complete, false);
   assert.ok(Object.values(census.auxiliaryMaps).every(map => map.status === 'complete'));
-  assert.equal(census.estimates.method, 'bottom_k_rank_conditioning_horvitz_thompson');
-  assert.ok(census.estimates.sampledKeySpaceFraction > 0 && census.estimates.sampledKeySpaceFraction < 0.01);
+  assert.equal(census.coverage.method, 'deterministic_bounded_enumeration');
+  assert.deepEqual([census.scope, census.totalsBasis], ['bounded_partial_enumeration', 'observed_partial']);
+  // No extrapolation of any kind survives in the v0.5.0 data contract.
+  assert.equal(census.estimates, undefined);
+  assert.doesNotMatch(JSON.stringify(result.data), /"(?:estimates|standardError\w*|lower95\w*|upper95\w*|\w*ConfidenceInterval|\w*Extrapolated\w*)":|horvitz|unbiased/i);
+  // Reference observation at Testnet block 770000 (first 500 records from the hash-derived offset).
+  assert.equal(census.observed.lockedCount, 122);
+  assert.equal(census.observed.lockedEscrowRaw, '796409935368423034260');
+  assert.equal(census.classes.closed.count, 378);
   const total = Object.values(census.classes).reduce((sum, row) => sum + row.count, 0);
   assert.equal(total, 500);
   assert.equal(census.classes.closed.escrowRaw, null);
-  // A second replay of the same pinned block yields identical observations and estimates.
+  // A second replay of the same pinned block yields identical observations.
   const again = await checkEscrow({ provider: replayProvider().provider, ...REFERENCE_CENSUS });
   assert.deepEqual(again.data.escrowCensus.observed, census.observed);
-  assert.deepEqual(again.data.escrowCensus.estimates, census.estimates);
+  assert.deepEqual(again.data.escrowCensus.classes, census.classes);
 });
