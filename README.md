@@ -11,7 +11,7 @@ npm ci --ignore-scripts
 node bin/flop-doctor.mjs check
 ```
 
-To install the CLI from a release tarball:
+To install the CLI, download the tarball from the [FLOP Doctor v0.2.0 release](https://github.com/0xRomanSI/flop-doctor/releases/tag/v0.2.0).
 
 ```sh
 npm install -g --ignore-scripts ./flop-doctor-0.2.0.tgz

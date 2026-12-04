@@ -4,6 +4,13 @@
   "type": "module",
   "description": "Keyless, read-only operational diagnostics CLI for the FLOP Network ecosystem (humans and AI agents)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xRomanSI/flop-doctor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/0xRomanSI/flop-doctor/issues"
+  },
   "engines": {
     "node": ">=22"
   },
