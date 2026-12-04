@@ -1,6 +1,6 @@
 {
   "name": "flop-inspect",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "Independent, read-only diagnostics and on-chain forensics for the FLOP Network",
   "license": "MIT",
@@ -37,6 +37,7 @@
     "SKILL.md",
     "llms.txt",
     "LICENSE",
+    "NOTICE",
     "CHANGELOG.md",
     "SECURITY.md",
     "docs",

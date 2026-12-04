@@ -1,0 +1,8 @@
+FLOP Inspect
+Copyright (c) 2026 FLOP Inspect contributors
+
+FLOP Inspect was first published as flop-doctor (Copyright (c) 2026 flop-doctor contributors).
+
+Portions of the FLOP Testnet profile pins, Planck helpers, finalized event extraction and
+faucet sponsor-vs-agent logic are adapted from flop-agent-kit,
+Copyright (c) 2026 flop-agent-kit contributors, used under the MIT License.

@@ -1,7 +1,8 @@
 // Network health, finality lag, fee congestion, voucher cutoff, and gateway diagnostics.
 
-import { finding } from '../model.mjs';
+import { finding, transportFailure } from '../model.mjs';
 import { formatFlop, formatMultiplier, PLANCK, sanitizeText } from '../format.mjs';
+import { CATALOG_MAX_BYTES } from '../net.mjs';
 
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
@@ -14,8 +15,9 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
   const peerReads = Promise.all(peers.map(async url => {
     try {
       return { url, ...await provider.compareRpc(url) };
-    } catch {
-      return { url, status: 'unavailable', authenticatedFinality: false };
+    } catch (error) {
+      return { url, status: 'unavailable', authenticatedFinality: false,
+        failure: transportFailure(error, { userSupplied: true }) };
     }
   }));
   const services = includeServices ? checkServices({ provider, profile, indexers }) : null;
@@ -32,6 +34,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         const disagree = ['diverge', 'genesis_mismatch'].includes(peer.status);
         findings.push(finding({
           code: disagree ? 'RPC_PEER_CONTRADICTION' : peer.status === 'agree' ? 'RPC_PEER_AGREEMENT' : 'RPC_PEER_UNAVAILABLE',
+          ...(peer.failure ? { origin: peer.failure.origin } : {}),
           category: 'network', severity: disagree ? 'fail' : peer.status === 'agree' ? 'info' : 'warn',
           confidence: peer.status === 'unavailable' ? 'unknown' : 'confirmed',
           title: disagree ? 'RPC observations contradict each other' : peer.status === 'agree'
@@ -48,19 +51,23 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
   try {
     snapshot = await provider.getSnapshot();
   } catch (error) {
-    const origin = error?.code === 'UNSAFE_URL' ? 'configuration' : 'upstream';
-    errors.push({ source: 'rpc', origin, fatal: true, message: sanitizeText(error?.message, 200) });
+    const endpoint = provider.rpcEndpoint ?? profile.rpcWss;
+    const failure = transportFailure(error, { userSupplied: Boolean(provider.rpcOverridden) });
+    errors.push({ source: 'rpc', origin: failure.origin, fatal: true, message: sanitizeText(error?.message, 200) });
     findings.push(finding({
       code: 'RPC_UNAVAILABLE',
-      origin,
+      origin: failure.origin,
       category: 'network',
       severity: 'fail',
-      confidence: 'confirmed',
+      confidence: failure.confidence,
       title: 'RPC endpoint unreachable',
-      summary: `Could not connect or read finalized state from ${profile.rpcWss}: ${sanitizeText(error?.message, 160)}`,
-      evidence: { rpc: profile.rpcWss },
+      summary: `Could not connect or read finalized state from ${endpoint}: ${sanitizeText(error?.message, 160)}${
+        failure.origin === 'unknown' ? ' The cause may be the local resolver, a network policy or the endpoint.' : ''}`,
+      evidence: { rpc: endpoint, rpcOverridden: Boolean(provider.rpcOverridden), errorCode: failure.code },
       recommendations: [
-        'Retry with --timeout 30000 or verify network connectivity to the pinned WSS RPC.',
+        provider.rpcOverridden
+          ? 'Check the --rpc URL, then retry with --timeout 30000.'
+          : 'Retry with --timeout 30000 and check local DNS, VPN or firewall rules before assuming an outage.',
         'Do not submit new transactions while finalized chain state cannot be read.',
       ],
     }));
@@ -192,10 +199,13 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         findings.push(finding({
           code: 'FEE_CONGESTION_HIGH',
           category: 'network',
-          severity: 'fail',
+          // Congestion raises fees; it does not by itself stop a transaction. Affordability is judged from
+          // call-specific fee quotes, which already include the multiplier.
+          severity: 'warn',
           confidence: 'confirmed',
+          origin: 'upstream',
           title: 'High chain fee congestion',
-          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x over ${fee.samples.length} finalized samples). Variable transaction fees are elevated. Miner escrow requirements are published separately.`,
+          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x over ${fee.samples.length} finalized samples). Variable transaction fees are elevated. This is not a block on its own: compare the call-specific fee quote with your allowance. Miner escrow requirements are published separately.`,
           evidence: data.feeMultiplier,
           recommendations: [
             'Check current call-specific fees and your fee allowance before opening or recovering a channel.',
@@ -249,24 +259,66 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     }
   }
 
-  // Voucher campaign status
-  if (snapshot.voucherCutoffBlock !== null) {
-    const active = snapshot.finalizedNumber >= snapshot.voucherCutoffBlock;
+  // Voucher campaign status. RetainedMint.Cutoff is only the first block that observed the campaign
+  // active and is never cleared, so it cannot show expiry or closure.
+  let campaign = null;
+  let campaignConfidence = 'confirmed';
+  if (!light) {
+    try {
+      campaign = await provider.getCampaignState();
+    } catch {
+      campaign = null;
+    }
+  }
+  if (!campaign || campaign.status === 'unavailable') {
+    if (snapshot.campaignStatus) {
+      campaign = { status: snapshot.campaignStatus, basis: 'variant_byte', activatedAtMs: null, expiresAtMs: null,
+        instruments: [], closeReason: null };
+      campaignConfidence = 'likely';
+    } else {
+      campaign = null;
+      if (provider.sourceMode === 'live') {
+        errors.push({ source: 'voucherCampaign', fatal: false, message: 'Campaign.Campaign could not be read.' });
+      }
+    }
+  }
+  if (campaign) {
+    const expired = campaign.status === 'active' && campaign.expiresAtMs !== null && snapshot.timestampMs !== null &&
+      BigInt(snapshot.timestampMs) >= BigInt(campaign.expiresAtMs);
+    const status = expired ? 'expired' : campaign.status;
     data.voucherCampaign = {
-      active,
-      cutoffBlock: snapshot.voucherCutoffBlock.toString(),
+      status, basis: campaign.basis, activatedAtMs: campaign.activatedAtMs ?? null, expiresAtMs: campaign.expiresAtMs ?? null,
+      closeReason: campaign.closeReason ?? null, instruments: campaign.instruments ?? [],
+      firstActiveBlock: snapshot.voucherCutoffBlock?.toString() ?? null,
     };
-    findings.push(finding({
-      code: active ? 'VOUCHER_CAMPAIGN_ACTIVE' : 'VOUCHER_CAMPAIGN_INACTIVE',
-      category: 'network',
-      severity: active ? 'ok' : 'warn',
-      confidence: 'confirmed',
-      title: active ? 'On-chain voucher campaign is active' : 'On-chain voucher campaign not yet active',
-      summary: active
-        ? `Finalized block ${snapshot.finalizedNumber} is past RetainedMint.Cutoff (${snapshot.voucherCutoffBlock}). Eligible settlements can earn Testnet vouchers.`
-        : `Finalized block ${snapshot.finalizedNumber} has not reached RetainedMint.Cutoff (${snapshot.voucherCutoffBlock}).`,
-      evidence: data.voucherCampaign,
-    }));
+    const until = campaign.expiresAtMs ? ` until ${new Date(Number(campaign.expiresAtMs)).toISOString()}` : '';
+    const pin = profile.voucherAssets?.agent;
+    if (pin && campaign.instruments?.length && !campaign.instruments.includes(pin)) {
+      findings.push(finding({
+        code: 'VOUCHER_ASSET_PIN_MISMATCH', category: 'network', severity: 'warn', confidence: 'confirmed',
+        origin: 'compatibility', title: 'Pinned agent voucher asset is not a campaign instrument',
+        summary: 'The finalized campaign deployment lists different instruments. Voucher balances may use the wrong asset.',
+        evidence: { pinnedAgentAsset: pin, instruments: campaign.instruments },
+      }));
+    }
+    const spec = {
+      active: ['VOUCHER_CAMPAIGN_ACTIVE', 'ok', 'On-chain voucher campaign is active',
+        `Campaign.Campaign reports Active${until}. The runtime enforces eligibility for each settlement.`],
+      expired: ['VOUCHER_CAMPAIGN_EXPIRED', 'warn', 'On-chain voucher campaign has expired',
+        `Campaign.Campaign is Active, but the finalized timestamp is past expiresAt${until.replace(' until', '')}. The runtime does not mint for an expired campaign.`],
+      closed: ['VOUCHER_CAMPAIGN_CLOSED', 'warn', 'On-chain voucher campaign is closed',
+        `Campaign.Campaign reports Closed${campaign.closeReason ? ` (${sanitizeText(campaign.closeReason, 80)})` : ''}. New settlements earn no vouchers.`],
+      never_enabled: ['VOUCHER_CAMPAIGN_INACTIVE', 'warn', 'On-chain voucher campaign is not enabled',
+        'Campaign.Campaign has never been enabled on this network.'],
+    }[status];
+    if (spec) {
+      findings.push(finding({
+        code: spec[0], category: 'network', severity: spec[1], confidence: campaignConfidence,
+        origin: spec[1] === 'ok' ? null : 'upstream', title: spec[2],
+        summary: campaignConfidence === 'likely' ? `${spec[3]} Light mode decoded the variant only.` : spec[3],
+        evidence: data.voucherCampaign,
+      }));
+    }
   }
 
   return finish(snapshot);
@@ -299,7 +351,7 @@ export async function checkServices({ provider, profile, indexers = profile.defa
       let models = [];
       {
         try {
-          const cat = await provider.fetchJson(`${profile.gateway}/v1/models`);
+          const cat = await provider.fetchJson(`${profile.gateway}/v1/models`, { maxBytes: CATALOG_MAX_BYTES });
           if (cat.ok && Array.isArray(cat.data?.data)) {
             models = cat.data.data
               .map(m => sanitizeText(m?.id, 80))
@@ -308,8 +360,9 @@ export async function checkServices({ provider, profile, indexers = profile.defa
           } else {
             errors.push({ source: 'gateway', fatal: false, message: 'Public model catalog returned an invalid or unsuccessful response.' });
           }
-        } catch {
-          errors.push({ source: 'gateway', fatal: false, message: 'Public model catalog unavailable.' });
+        } catch (error) {
+          errors.push({ source: 'gateway', fatal: false, message: error?.code === 'RESPONSE_TOO_LARGE'
+            ? 'Public model catalog exceeded the response size limit.' : 'Public model catalog unavailable.' });
         }
       }
       data.gateway = {

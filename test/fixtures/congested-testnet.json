@@ -43,7 +43,38 @@
     "https://gateway.testnet.flop.network/v1/models": {
       "status": 200,
       "data": {
-        "data": [{ "id": "qwen/qwen3-14b" }]
+        "data": [
+          {
+            "id": "qwen/qwen3-14b",
+            "context_length": 32768,
+            "top_provider": {
+              "context_length": 32768,
+              "max_completion_tokens": 32768
+            },
+            "x-flop": {
+              "registry_model": "qwen/qwen3-14b",
+              "registry_version": "1",
+              "model_hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "precision": 2,
+              "decode_policy_hash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+              "backend_model_name": "qwen/qwen3-14b",
+              "serving_profile": {
+                "max_model_len": 32768,
+                "max_output_tokens": 32768
+              },
+              "price_sources": [
+                {
+                  "miner_address": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+                  "flop_per_gn": "0.00000002",
+                  "gn_per_prompt_token": "30",
+                  "gn_per_completion_token": "30",
+                  "effective_at": "2026-12-01T00:00:00.000Z",
+                  "expires_at": "2027-12-01T00:00:00.000Z"
+                }
+              ]
+            }
+          }
+        ]
       }
     },
     "https://faucet.flop.network/chain": {
@@ -78,8 +109,13 @@
         "live": true,
         "ready": true,
         "dependencies": {
-          "signing": { "ok": true, "held": false },
-          "funding": { "ok": true }
+          "signing": {
+            "ok": true,
+            "held": false
+          },
+          "funding": {
+            "ok": true
+          }
         }
       }
     },

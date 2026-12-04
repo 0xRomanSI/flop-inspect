@@ -1,7 +1,7 @@
 // Faucet readiness diagnostics: distinguishes sponsor-lane exhaustion from agent-lane availability
 // and evaluates rolloverRequiresSpend eligibility when a wallet address is provided.
 
-import { finding } from '../model.mjs';
+import { finding, transportFailure } from '../model.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
 
 const SPONSOR_EXHAUSTED_STATES = new Set([
@@ -50,15 +50,17 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       provider.fetchJson(`${base}/health`),
     ]);
   } catch (error) {
-    errors.push({ source: 'faucet', fatal: true, message: sanitizeText(error?.message, 200) });
+    const failure = transportFailure(error);
+    errors.push({ source: 'faucet', origin: failure.origin, fatal: true, message: sanitizeText(error?.message, 200) });
     findings.push(finding({
       code: 'FAUCET_UNREACHABLE',
       category: 'faucet',
       severity: 'fail',
-      confidence: 'confirmed',
+      origin: failure.origin,
+      confidence: failure.confidence,
       title: 'Faucet service unreachable',
       summary: `Failed reading ${base}: ${sanitizeText(error?.message, 160)}`,
-      evidence: { url: base },
+      evidence: { url: base, errorCode: failure.code },
       recommendations: ['Retry later; do not submit faucet claims while /chain, /limits, and /health cannot be read.'],
     }));
     return { findings, data, errors };

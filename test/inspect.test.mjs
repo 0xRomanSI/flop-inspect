@@ -69,7 +69,7 @@ test('RPC failure preserves gateway and indexer observations', async () => {
 test('catalog, fixture listing and independently verified offers retain separate counts', async () => {
   const data = fixture();
   const [row] = data.http['https://mailbox.testnet.flop.network/api/session-offers'].data.data;
-  data.http['/v1/models'] = { data: { data: [
+  data.http['https://gateway.testnet.flop.network/v1/models'] = { data: { data: [
     { id: 'one', 'x-flop': { model_hash: row.offer.modelHash } },
     { id: 'two', 'x-flop': { model_hash: hash('aa') } },
   ] } };
@@ -82,13 +82,55 @@ test('catalog, fixture listing and independently verified offers retain separate
 test('preflight uses separate budget, wallet preservation and quoted-fee gates', async () => {
   const provider = { getWalletState: async () => ({ spendable: 100n, free: 100n }),
     getExistentialDeposit: async () => 10n };
-  const offer = { estimatedEscrowRaw: '70', openFeeRaw: '15', tariffEstimateRaw: '60',
+  const offer = { estimatedEscrowRaw: '70', openFeeRaw: '15', tariffEstimateRaw: '60', tariff: { kind: 'upper_bound' },
     admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified' };
   const run = (offers, budgetFlop = '0.000000000000000085') => assessPreflight({ provider, offers, budgetFlop, address: 'sample' });
   assert.equal((await run([offer])).data.preflight.status, 'estimated_affordable');
   assert.equal((await run([offer], '0.000000000000000084')).data.preflight.status, 'blocked');
   assert.equal((await run([{ ...offer, openFeeRaw: '25' }], '1')).data.preflight.candidates[0].walletCanCover, false);
   assert.equal((await run([{ ...offer, openFeeRaw: null }])).data.preflight.status, 'inconclusive');
+});
+
+test('fee congestion never blocks preflight; only untrustworthy chain state does', async () => {
+  const provider = { getWalletState: async () => ({ spendable: 100n, free: 100n }), getExistentialDeposit: async () => 10n };
+  const offer = { estimatedEscrowRaw: '70', openFeeRaw: '15', tariff: { kind: 'upper_bound' },
+    admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified' };
+  const congested = [{ code: 'FEE_CONGESTION_HIGH', severity: 'fail' }];
+  const result = await assessPreflight({ provider, offers: [offer], address: 'sample', networkFindings: congested });
+  assert.equal(result.data.preflight.status, 'estimated_affordable');
+  assert.equal(result.data.preflight.feeCongestion, 'high');
+  assert.ok(result.findings.some(f => f.code === 'PREFLIGHT_FEES_CONGESTED' && f.severity === 'info'));
+  const down = await assessPreflight({ provider, offers: [offer], address: 'sample',
+    networkFindings: [{ code: 'RPC_UNAVAILABLE', severity: 'fail' }] });
+  assert.deepEqual([down.data.preflight.status, down.data.preflight.blockReasons], ['blocked', ['network:RPC_UNAVAILABLE']]);
+});
+
+test('estimate mode prices candidates without reading any wallet', async () => {
+  let walletReads = 0;
+  const provider = { getWalletState: async () => { walletReads++; return null; }, getExistentialDeposit: async () => { walletReads++; return 0n; } };
+  const offers = [
+    { estimatedEscrowRaw: '900', openFeeRaw: '10', tariff: { kind: 'upper_bound' }, admission: 'passes_sampled_chain_checks', slug: 'b' },
+    { estimatedEscrowRaw: '500', openFeeRaw: '10', tariff: { kind: 'upper_bound' }, admission: 'passes_sampled_chain_checks', slug: 'a' },
+    { estimatedEscrowRaw: '100', openFeeRaw: '10', tariff: { kind: 'unknown' }, admission: 'passes_sampled_chain_checks', slug: 'c' },
+  ];
+  const result = await assessPreflight({ provider, offers });
+  assert.equal(walletReads, 0);
+  assert.equal(result.data.preflight.mode, 'estimate');
+  assert.equal(result.data.preflight.status, 'estimated');
+  assert.deepEqual([result.data.preflight.cheapestTotalRaw, result.data.preflight.cheapestTotalKind], ['510', 'upper_bound']);
+  assert.equal(result.data.preflight.candidates[2].totalKind, 'lower_bound');
+  assert.ok(result.findings.some(f => f.code === 'PREFLIGHT_COST_ESTIMATE'));
+  const none = await assessPreflight({ provider, offers: [offers[2]] });
+  assert.equal(none.data.preflight.status, 'inconclusive');
+});
+
+test('the estimate command runs offline from a fixture without --address', () => {
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/flop-inspect.mjs', import.meta.url)), 'estimate',
+    '--fixture', fixturePath, '--output', 'agent'], { encoding: 'utf8' });
+  const report = JSON.parse(run.stdout);
+  assert.equal(report.command, 'estimate');
+  assert.equal(report.data.preflight.mode, 'estimate');
+  assert.equal(report.data.preflight.address, null);
 });
 
 test('offline receipt verifies the signed amounts and rejects a modified payload', async () => {

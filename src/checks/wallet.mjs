@@ -2,6 +2,13 @@ import { finding } from '../model.mjs';
 import { validateAddress } from '../chain.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
 
+// Each active state, the deadline that unlocks it, and the permissionless call that recovers escrow.
+const RECOVERY = {
+  Open: 'computeChannel.timeout',
+  Settling: 'computeChannel.finalize',
+  PendingAck: 'computeChannel.expire_force_open',
+};
+
 export async function checkWallet({ provider, profile, address }) {
   const findings = [];
   const errors = [];
@@ -31,7 +38,8 @@ export async function checkWallet({ provider, profile, address }) {
     spendableBasis: 'max(0, free - frozen), before fees and account preservation requirements',
     nonce: raw(wallet.nonce), agentVoucherRaw: raw(wallet.voucherBalance),
     agentVoucherFlop: wallet.voucherBalance === null ? null : formatFlop(wallet.voucherBalance, 18),
-    pendingVoucher: wallet.pendingVoucher, voucherCutoffBlock: raw(snapshot.voucherCutoffBlock),
+    // Deprecated in 0.4.0: RetainedMint.Pending is a per-block buffer that is empty between blocks.
+    pendingVoucher: null, voucherCutoffBlock: raw(snapshot.voucherCutoffBlock),
   };
   for (const message of wallet.voucherReadErrors ?? []) errors.push({ source: 'vouchers', fatal: false, message });
 
@@ -50,11 +58,7 @@ export async function checkWallet({ provider, profile, address }) {
       `Assets.Account records ${data.wallet.agentVoucherFlop} agent voucher units.`);
   } else {
     add('VOUCHERS_ZERO', 'vouchers', 'info', 'Finalized agent voucher balance is zero',
-      'Current holdings and account nonce cannot establish the reason. Inspect a known settlement with channel --at-block.');
-  }
-  if (wallet.pendingVoucher !== null && /^[1-9][0-9]*$/.test(String(wallet.pendingVoucher))) {
-    add('VOUCHERS_PENDING_MINT', 'vouchers', 'info', 'RetainedMint records a pending amount',
-      'Pending issuance and the finalized asset balance describe different stages.', { pendingVoucher: wallet.pendingVoucher });
+      'Current holdings and account nonce cannot establish the reason. Inspect a known settlement with flop-inspect channel <id>.');
   }
 
   data.channels = { explorerHintCount: 0, verifiedActiveOrStuck: [], coverage: 'sampled explorer hints' };
@@ -87,17 +91,20 @@ export async function checkWallet({ provider, profile, address }) {
       continue;
     }
     const channel = read.value;
-    if (channel.agentAccountId !== accountId || !['Open', 'Settling'].includes(channel.state)) continue;
-    const deadline = channel.state === 'Settling' ? channel.challengeEnd : channel.openedAt + channel.maxDuration;
+    if (channel.agentAccountId !== accountId || !Object.hasOwn(RECOVERY, channel.state)) continue;
+    const deadline = channel.state === 'Settling' ? channel.challengeEnd
+      : channel.state === 'PendingAck' ? channel.ackDeadline : channel.openedAt + channel.maxDuration;
     data.channels.verifiedActiveOrStuck.push({
       channelId: channel.channelId, state: channel.state, escrowFlop: formatFlop(channel.escrow, 18),
       deadlineBlock: raw(deadline), pastDue: deadline !== null && snapshot.finalizedNumber > deadline,
+      recoveryCall: RECOVERY[channel.state],
     });
   }
   const stuck = data.channels.verifiedActiveOrStuck.filter(channel => channel.pastDue);
   if (stuck.length) {
     add('WALLET_HAS_STUCK_CHANNELS', 'wallet', 'fail', 'Verified channel(s) past a recovery deadline',
-      'Escrow remains in finalized Open or Settling channels.', { channels: stuck },
+      `Escrow remains in finalized channels past their deadline. Recovery: ${[...new Set(stuck.map(c => c.recoveryCall))].join(', ')}.`,
+      { channels: stuck },
       [`Inspect with flop-inspect channel ${sanitizeText(stuck[0].channelId)} for channel state and the recovery fee estimate.`]);
   }
   return result;

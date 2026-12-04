@@ -5,7 +5,7 @@ import { resolveExternalUrl, TransportReadError } from './net.mjs';
 const READ_METHODS = new Set([
   'rpc_methods', 'system_chain', 'system_properties',
   'chain_getBlockHash', 'chain_getFinalizedHead', 'chain_getHeader', 'chain_getBlock',
-  'state_getRuntimeVersion', 'state_getMetadata', 'state_getStorage',
+  'state_getRuntimeVersion', 'state_getMetadata', 'state_getStorage', 'state_getKeysPaged',
   'state_getStorageAt', 'state_queryStorageAt',
 ]);
 const READ_CALLS = new Set([
@@ -18,9 +18,10 @@ export function isReadOnlyRpc(method, params = []) {
 }
 
 export async function openRpc(rpcUrl, options = {}) {
-  const { timeoutMs = 20_000 } = options;
+  // `webSocket` lets tests substitute the socket class. URL and DNS checks still run in full.
+  const { timeoutMs = 20_000, webSocket: Socket = WebSocket } = options;
   const { url, lookup } = await resolveExternalUrl(rpcUrl, { ...options, protocols: ['wss:'] });
-  const socket = new WebSocket(url, {
+  const socket = new Socket(url, {
     lookup, handshakeTimeout: timeoutMs, maxPayload: 16 * 1024 * 1024,
     perMessageDeflate: false, followRedirects: false, rejectUnauthorized: true,
   });

@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { finding } from '../model.mjs';
 import { sanitizeText } from '../format.mjs';
 
+// The bundled SDK is pinned exactly in package.json and npm-shrinkwrap.json; keep this in step.
 const SDK_VERSION = '0.15.0';
 
 function isSupportedByPackage(pkg, specVersion, txVersion) {
@@ -106,15 +107,19 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
   const SUPPORTED_SPEC_VERSIONS = sdk?.SUPPORTED_SPEC_VERSIONS;
   const qualified = { transactionVersion: 2, supportedSpecVersions: SUPPORTED_SPEC_VERSIONS };
   const packages = [
-    { name: '@flop-labs/sdk', version: SDK_VERSION, ...qualified },
-    { name: '@flop-labs/cli', version: '0.11.0', ...qualified, notes: 'Published CLI targets SDK 0.15.0.' },
-    { name: 'flop-sdk', version: '0.6.0', ...qualified, notes: 'Exact allowlist checked in the published Python wheel.' },
+    { name: '@flop-labs/sdk', version: SDK_VERSION, ...qualified, basis: 'bundled_sdk_export',
+      notes: 'SUPPORTED_SPEC_VERSIONS exported by the bundled SDK.' },
+    { name: '@flop-labs/cli', version: '0.11.0', ...qualified, basis: 'dependency_range_assumption',
+      notes: `Declares @flop-labs/sdk ^0.15.0, so its list depends on the SDK resolved at install time. Assessed with the bundled SDK ${SDK_VERSION} list; inspect an installation with --check-dir.` },
+    { name: 'flop-sdk', version: '0.6.0', ...qualified, basis: 'published_wheel_allowlist',
+      notes: `The published Python wheel carried the same allowlist as SDK ${SDK_VERSION} at release verification.` },
     ...(profile.sdkCompatibility?.packages ?? []),
   ];
   const matrix = packages.map(pkg => ({
     name: pkg.name,
     version: pkg.version,
     ...isSupportedByPackage(pkg, snapshot.specVersion, snapshot.transactionVersion),
+    basis: pkg.basis ?? 'profile_release_record',
     notes: pkg.notes ?? null,
   }));
 
@@ -208,7 +213,8 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
         summary: `Live chain runs ${snapshot.specName} specVersion ${snapshot.specVersion} (txVersion ${snapshot.transactionVersion}), but ${pkg.name}@${pkg.version} (${pkg.source}) fails qualification: ${check.reason}.`,
         evidence: { package: `${pkg.name}@${pkg.version}`, source: pkg.source, runtime: data.runtime },
         recommendations: [
-          `Use a release explicitly qualifying specVersion ${snapshot.specVersion}. SDK ${SDK_VERSION} qualifies 1014047.`,
+          `Use a release explicitly qualifying specVersion ${snapshot.specVersion}. The bundled SDK ${SDK_VERSION} ${
+            Array.isArray(SUPPORTED_SPEC_VERSIONS) && SUPPORTED_SPEC_VERSIONS.includes(snapshot.specVersion) ? 'qualifies' : 'does not qualify'} it.`,
           'Pause automated spending across runtime upgrades until the pinned SDK supports the new specVersion.',
         ],
       }));

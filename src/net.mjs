@@ -6,6 +6,9 @@ import https from 'node:https';
 import { Readable } from 'node:stream';
 import { sanitizeText } from './format.mjs';
 
+// The gateway catalog carries per-miner price rows and outgrew the 512 KiB default in v0.3.0.
+export const CATALOG_MAX_BYTES = 4 * 1024 * 1024;
+
 export class UnsafeUrlError extends Error {
   constructor(message) {
     super(message);
@@ -35,7 +38,7 @@ function inCidr4(ipInt, baseStr, prefix) {
   return (ipInt & mask) === (base & mask);
 }
 
-/** Return true if an IPv4 or IPv6 address is loopback, private, link-local, carrier-grade NAT, or multicast. */
+/** Return true unless an address is globally routable unicast: blocks private, loopback, link-local, CGNAT, multicast, documentation, benchmarking and transition ranges. */
 export function isPrivateIp(rawIp) {
   const ip = String(rawIp).trim().replace(/%.*$/, '').toLowerCase();
   const kind = net.isIP(ip);
@@ -50,6 +53,7 @@ export function isPrivateIp(rawIp) {
       ['172.16.0.0', 12],
       ['192.0.0.0', 24],
       ['192.0.2.0', 24],
+      ['192.88.99.0', 24],
       ['192.168.0.0', 16],
       ['198.18.0.0', 15],
       ['198.51.100.0', 24],
@@ -60,13 +64,40 @@ export function isPrivateIp(rawIp) {
     return blockedRanges.some(([base, prefix]) => inCidr4(n, base, prefix));
   }
   if (kind === 6) {
-    // Only global unicast is eligible. Exclude documentation and transition ranges.
-    const normalized = new URL(`https://[${ip}]`).hostname.slice(1, -1);
-    const [first, second] = normalized.split(':').map(word => parseInt(word, 16));
-    return (first & 0xe000) !== 0x2000 || first === 0x2002 ||
-      (first === 0x2001 && (second < 0x200 || second === 0xdb8)) || first === 0x3fff;
+    const words = expandIpv6(ip);
+    if (!words) return true;
+    const [first, second] = words;
+    // Only global unicast (2000::/3) is eligible. Everything else is loopback, unspecified,
+    // IPv4-mapped or -translated, unique-local, link-local, multicast or otherwise not globally routed.
+    if ((first & 0xe000) !== 0x2000) return true;
+    return (first === 0x2001 && second < 0x0200) || // 2001::/23 IETF protocol assignments (Teredo, benchmarking, ORCHID)
+      (first === 0x2001 && second === 0x0db8) || // 2001:db8::/32 documentation
+      first === 0x2002 || // 2002::/16 6to4, which embeds an IPv4 address
+      first === 0x3fff; // 3fff::/20 documentation (blocked as /16)
   }
   return true;
+}
+
+/** Expand any valid IPv6 text form, including `::` compression and an IPv4 tail, to eight 16-bit words. */
+export function expandIpv6(rawIp) {
+  const ip = String(rawIp).trim().replace(/^\[|\]$/g, '').replace(/%.*$/, '').toLowerCase();
+  if (net.isIP(ip) !== 6) return null;
+  let text = ip;
+  const tail = text.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (tail) {
+    const v4 = ipv4ToInt(tail[1]);
+    if (v4 === null) return null;
+    text = text.slice(0, -tail[1].length) + `${(v4 >>> 16).toString(16)}:${(v4 & 0xffff).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parse = part => (part ? part.split(':') : []).map(word => parseInt(word, 16));
+  const head = parse(halves[0]);
+  const rest = halves.length === 2 ? parse(halves[1]) : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const words = [...head, ...Array(halves.length === 2 ? missing : 0).fill(0), ...rest];
+  return words.length === 8 && words.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffff) ? words : null;
 }
 
 const BLOCKED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback']);
