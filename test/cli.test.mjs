@@ -42,7 +42,7 @@ test('agent output is single-line deterministic JSON with exit codes 0/1/2', () 
   assert.equal(combined.status, 1);
   const combinedCodes = JSON.parse(combined.stdout).findings.map(f => f.code);
   assert.ok(combinedCodes.includes('FEE_CONGESTION_HIGH'));
-  assert.ok(combinedCodes.includes('OFFERS_BLOCKED_BY_FEE_CONGESTION'));
+  assert.ok(combinedCodes.includes('OFFERS_EXCEED_BUDGET'));
 
   // Unsafe URL exits 2
   const unsafe = runCliProc(['network', '--rpc', 'wss://127.0.0.1:9944']);
@@ -85,4 +85,27 @@ test('schema and diagnose commands work offline', () => {
   const diag = runCliProc(['diagnose', '--error', 'turn tariff exceeds escrow', '--output', 'agent']);
   assert.equal(diag.status, 1);
   assert.equal(JSON.parse(diag.stdout).findings[0].code, 'TURN_TARIFF_EXCEEDS_ESCROW');
+});
+
+test('bad CLI numeric inputs and unsupported networks return usage errors without echoing input', () => {
+  for (const args of [['network', '--timeout', '0'], ['network', '--network', 'mainnet'],
+    ['network', '--network', '__proto__'], ['network', '--rpc', 'wss://example.org/?token=SENSITIVE']]) {
+    const result = runCliProc(args);
+    assert.equal(result.status, 2);
+    assert.doesNotMatch(result.stderr, /SENSITIVE|ValidationError|at runCli/);
+  }
+});
+
+test('a gap below the current runtime spec still fails exact SDK qualification', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'flop-doctor-gap-'));
+  try {
+    const path = join(dir, 'fixture.json');
+    writeFileSync(path, JSON.stringify({ chain: { specVersion: 1014046 } }));
+    const result = runCliProc(['runtime', '--fixture', path, '--output', 'agent']);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(result.stdout);
+    assert.ok(report.findings.some(f => f.code === 'RUNTIME_UNSUPPORTED_BY_SDK' && f.origin === 'compatibility'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

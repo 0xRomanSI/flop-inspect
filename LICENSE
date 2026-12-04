@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2026 flop-doctor contributors
+Copyright (c) 2026 flop-agent-kit contributors (adapted portions)
 Portions of FLOP Testnet profile pins, Planck helpers, finalized event extraction,
 and faucet sponsor-vs-agent logic adapted from flop-agent-kit under the MIT License.
 

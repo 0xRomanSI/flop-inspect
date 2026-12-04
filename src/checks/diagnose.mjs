@@ -1,309 +1,161 @@
-// Offline deterministic error & log classifier for common FLOP operational failure modes.
-// Treats all error text as untrusted data and distinguishes confirmed vs likely vs unknown causes.
-
+// Classify redacted failure evidence without reproducing the input in the report.
 import { finding } from '../model.mjs';
 import { sanitizeText } from '../format.mjs';
 
-/** Extract declared minimum FLOP from miner HTTP 402 error text (reused from autopilot/session logic). */
 export function extractDeclaredMinFlop(text) {
   const match =
-    /"(?:min_flop_per_turn|minEscrowFlop)"\s*:\s*"?([0-9]{1,6}(?:\.[0-9]{1,18})?)/.exec(text) ??
-    /escrow of at least ([0-9]{1,6}(?:\.[0-9]{1,18})?) FLOP/i.exec(text) ??
-    /\bmin\s+([0-9]{1,6}(?:\.[0-9]{1,18})?)\s*FLOP\b/i.exec(text);
-  return match ? match[1] : null;
+    /"(?:min_flop_per_turn|minEscrowFlop|minimumFlop)"\s*:\s*"?([0-9]{1,18}(?:\.[0-9]{1,18})?)/.exec(text) ??
+    /(?:escrow of|open with) at least ([0-9.]+) FLOP/i.exec(text) ??
+    /\bmin\s+([0-9.]+)\s*FLOP\b/i.exec(text);
+  return match && /^\d{1,18}(?:\.\d{1,18})?$/.test(match[1]) ? match[1] : null;
 }
 
-/** Flatten string, JSON error object, or nested causes[]/errors[] payload into sanitized text segments. */
 export function flattenErrorInput(rawInput) {
   const text = String(rawInput ?? '').trim();
   if (!text) return [];
-  if (text.startsWith('{') || text.startsWith('[')) {
+  if (/^[{[]/.test(text)) {
     try {
-      const parsed = JSON.parse(text);
+      const queue = [JSON.parse(text)];
       const segments = [];
-      const queue = [parsed];
-      const seen = new Set();
-      while (queue.length && segments.length < 25) {
-        const item = queue.shift();
-        if (item === null || item === undefined) continue;
-        if (typeof item === 'object') {
-          if (seen.has(item)) continue;
-          seen.add(item);
-          if (Array.isArray(item)) {
-            queue.push(...item);
-          } else {
-            for (const key of ['message', 'error', 'code', 'reason', 'detail', 'status']) {
-              if (item[key] !== undefined && typeof item[key] !== 'object') {
-                segments.push(sanitizeText(item[key], 400));
-              }
-            }
-            if (Array.isArray(item.causes)) queue.push(...item.causes);
-            if (Array.isArray(item.errors)) queue.push(...item.errors);
-            if (item.cause) queue.push(item.cause);
-            // Also include compact JSON representation for nested structured fields like funding.sponsor
-            segments.push(sanitizeText(JSON.stringify(item), 600));
+      for (let i = 0; i < queue.length && i < 40; i++) {
+        const item = queue[i];
+        if (Array.isArray(item)) {
+          queue.push(...item.slice(0, 20));
+        } else if (item && typeof item === 'object') {
+          const scalar = {};
+          for (const key of ['message', 'error', 'code', 'reason', 'detail', 'status', 'action', 'retryAfterSeconds',
+            'retry_after_seconds', 'minEscrowFlop', 'minimumFlop', 'min_flop_per_turn', 'feeMultiplier', 'fee_multiplier']) {
+            if (typeof item[key] === 'string') scalar[key] = sanitizeText(item[key], 500);
+            if (typeof item[key] === 'number') scalar[key] = item[key];
           }
-        } else {
-          segments.push(sanitizeText(item, 400));
+          segments.push(JSON.stringify(scalar));
+          for (const child of ['cause', 'causes', 'errors', 'error', 'response', 'body', 'data', 'funding', 'sponsor', 'miner', 'validator']) {
+            if (item[child] && typeof item[child] === 'object') queue.push(item[child]);
+          }
+        } else if (typeof item === 'string') {
+          segments.push(sanitizeText(item, 1500));
         }
       }
-      return [...new Set(segments.filter(Boolean))];
+      return segments.filter(segment => segment && segment !== '{}');
     } catch {
-      // fall back to plain text
+      // Log lines with non-JSON framing still contain useful reason codes.
     }
   }
-  return [sanitizeText(text, 2000)];
+  return [sanitizeText(text, 16000)];
 }
 
 export function diagnoseErrorInput(rawInput) {
   const segments = flattenErrorInput(rawInput);
-  const combined = segments.join(' | ');
+  const text = segments.join(' | ');
   const findings = [];
+  const add = (code, category, origin, severity, confidence, title, summary, recommendations = [], evidence = {}) =>
+    findings.push(finding({ code, category, origin, severity, confidence, title, summary, recommendations, evidence }));
+  const floor = extractDeclaredMinFlop(text);
+  const isOpen = /\/session\/open/i.test(text);
+  const http402 = /\b402\b/.test(text);
+  const http503 = /\b503\b/.test(text);
+  const fees = /fee_multiplier|feeMultiplier|fees\s+[0-9.]+\s*x\s*normal/i.test(text);
 
-  if (!combined) {
-    findings.push(finding({
-      code: 'EMPTY_ERROR_INPUT',
-      category: 'diagnose',
-      severity: 'warn',
-      confidence: 'unknown',
-      title: 'No error text provided',
-      summary: 'Provide --error "<text>", --file <path>, or pipe error output via --stdin.',
-    }));
-    return { findings, data: { inputSegments: [] }, errors: [] };
+  if (http503 && (isOpen || floor) && fees) {
+    add('MINER_503_FEE_CONGESTION', 'offers', 'upstream', 'fail', 'confirmed',
+      'Miner reported a fee-related session refusal',
+      'The response links admission to the fee level for this request.',
+      ['Check flop-doctor network for current fee evidence and compare the reported escrow floor with the approved budget.'],
+      { declaredMinFlop: floor });
+  } else if (/escrow_below_miner_minimum|min_flop_per_turn|minEscrowFlop|minimumFlop|escrow of at least [0-9.]+ FLOP/i.test(text)) {
+    add('MINER_402_BELOW_MINIMUM', 'offers', 'configuration', 'fail', 'confirmed',
+      'Miner reported an escrow floor above the supplied amount',
+      floor ? `The reported floor is ${floor} FLOP.` : 'The response lacks a parseable escrow amount.',
+      ['Compare the floor directly with a fresh offer and the approved budget. Inspect any already-open channel separately.'],
+      { declaredMinFlop: floor });
+  } else if (isOpen && (http503 || http402)) {
+    add(http503 ? 'MINER_503_REJECTED' : 'MINER_PAYMENT_REQUIRED', 'offers', 'unknown', 'fail', 'unknown',
+      'Miner session open was refused', 'The HTTP status alone leaves the specific cause unresolved.',
+      ['Inspect a redacted response reason and verify chain state for any already-open channel.']);
+  }
+  if (/turn tariff exceeds escrow/i.test(text)) {
+    add('TURN_TARIFF_EXCEEDS_ESCROW', 'offers', 'configuration', 'fail', 'confirmed',
+      'Escrow is below the computed turn tariff', 'The workload and pinned channel price can imply a tariff above the offer minimum.',
+      ['Check channel price and escrow. Use the actual metered G_n for settlement analysis.']);
   }
 
-  // 1. Miner 402 below minimum escrow
-  if (/\/session\/open\b.*\b402\b/i.test(combined) || /escrow_below_miner_minimum|min_flop_per_turn|escrow of at least [0-9.]+ FLOP/i.test(combined)) {
-    const minFlop = extractDeclaredMinFlop(combined);
-    findings.push(finding({
-      code: 'MINER_402_BELOW_MINIMUM',
-      category: 'offers',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Miner rejected channel open (HTTP 402): escrow below miner minimum',
-      summary: minFlop
-        ? `Miner requires an escrow of at least ${minFlop} FLOP per turn, above what was opened.`
-        : 'Miner rejected /session/open with HTTP 402 because channel escrow is below its minimum.',
-      evidence: { declaredMinFlop: minFlop },
-      recommendations: [
-        minFlop
-          ? `Raise session escrow to at least ${minFlop} FLOP (or scale by current fee multiplier) before opening a channel with this miner.`
-          : 'Inspect the 402 response body for minEscrowFlop / min_flop_per_turn and raise escrow accordingly.',
-        'Do not permanently blacklist this miner for an escrow-floor refusal; recover the unused channel via timeout if open.',
-      ],
-    }));
+  const retry = /(?:retry_after_seconds|retryAfterSeconds|Retry-After)["':=\s]+([0-9]{1,9})/i.exec(text);
+  const retryAfterHintSeconds = retry ? Number(retry[1]) : null;
+  const pending = /\bgrant_pending\b/i.test(text);
+  const busy = /\bfaucet_busy\b/i.test(text);
+  if (pending) {
+    add('FAUCET_AMBIGUOUS_PENDING', 'faucet', 'upstream', 'warn', 'confirmed',
+      'Faucet reported a pending grant', 'The request may already have been accepted.',
+      ['Reconcile finalized transfers first. For an unresolved claim, follow the official same-request, same-nonce reconciliation rules.']);
+  } else if (busy) {
+    add('FAUCET_DEFINITIVE_REFUSAL', 'faucet', 'upstream', 'fail', 'confirmed',
+      'Faucet claim queue is full', 'The service reports faucet_busy because this claim did not reach the faucet queue.',
+      ['Wait at least the advertised delay and use bounded backoff. A separate authorized claimant uses a fresh higher claim nonce after a definitive refusal.'],
+      { reason: 'faucet_busy', retryAfterHintSeconds });
+  } else if (/\b(?:agent_daily_cap|daily_cap)\b/i.test(text)) {
+    add('FAUCET_RATE_LIMIT', 'faucet', 'upstream', 'warn', 'confirmed',
+      'Faucet rate or budget limit reached', 'The reported reason indicates a cap.',
+      ['Check the official nextEligibleAt or nextFreeAt response and wait for the applicable window.'],
+      { retryAfterHintSeconds });
+  } else if (/\bagent_spend_missing\b/i.test(text)) {
+    add('FAUCET_REFILL_SPEND_MISSING', 'faucet', 'configuration', 'warn', 'confirmed',
+      'Faucet reported missing qualifying refill spend', 'The service did not find enough eligible finalized inference spend after the prior grant.',
+      ['Verify a known settlement with flop-doctor channel --at-block and check the current faucet policy.']);
+  } else if (/\b(?:signing_held|transfer_failed|transfer_preparation_failed)\b/i.test(text)) {
+    add('FAUCET_SERVICE_REFUSAL', 'faucet', 'upstream', 'warn', 'confirmed',
+      'Faucet reported a signing or transfer error', 'The reported reason describes a service-side problem.',
+      ['Check faucet health and reconcile any ambiguous transfer before a retry.'], { retryAfterHintSeconds });
+  } else if (/\bretry_later\b/i.test(text)) {
+    add('RETRY_LATER_UNCLASSIFIED', 'diagnose', 'unknown', 'warn', 'unknown',
+      'A service asked the caller to retry later', 'An action label alone cannot establish whether a grant was queued.',
+      ['Use the service-specific reason and reconcile any potentially submitted request.'], { retryAfterHintSeconds });
+  }
+  if (/sponsor/i.test(String(rawInput)) && /daily_limit_reached/i.test(text)) {
+    add('FAUCET_SPONSOR_HEALTH_FALSE_NEGATIVE', 'faucet', 'upstream', 'info', 'likely',
+      'Sponsor quota may explain faucet health', 'Agent claims and miner or validator sponsorship use distinct lanes.',
+      ['Check public faucet dependencies, signing holds, and freshness with flop-doctor faucet.']);
   }
 
-  // 2. Miner 503 fee congestion / overload
-  if (/fees\s+[0-9.]+\s*x\s*normal/i.test(combined) || (/\/session\/open\b.*\b503\b/i.test(combined) && /fee|min\s+[0-9.]+\s*FLOP/i.test(combined))) {
-    const minFlop = extractDeclaredMinFlop(combined);
-    findings.push(finding({
-      code: 'MINER_503_FEE_CONGESTION',
-      category: 'network',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Miner rejected session (HTTP 503) due to elevated chain fees',
-      summary: `Miner refused /session/open because chain fees pushed required escrow${minFlop ? ` to ${minFlop} FLOP` : ' higher'}.`,
-      evidence: { declaredMinFlop: minFlop },
-      recommendations: [
-        'Run `flop-doctor network` and `flop-doctor offers --budget <flop>` before signing new opens.',
-        'Wait for median transactionPayment.nextFeeMultiplier to drop or increase session escrow.',
-      ],
-    }));
-  } else if (/\/session\/open\b.*\b503\b/i.test(combined)) {
-    findings.push(finding({
-      code: 'MINER_503_REJECTED',
-      category: 'offers',
-      severity: 'fail',
-      confidence: 'likely',
-      title: 'Miner /session/open returned HTTP 503',
-      summary: 'Miner endpoint returned 503 Service Unavailable (often fee congestion, capacity full, or warm-pool busy).',
-      recommendations: [
-        'Check `flop-doctor network` for fee congestion and retry with a different verified miner.',
-        'If a channel was already opened on-chain, wait until maxDuration and call computeChannel.timeout.',
-      ],
-    }));
+  if (/bad signature|AncientBirthBlock|stale.*era/i.test(text)) {
+    add('BAD_SIGNATURE_MORTAL_ERA', 'network', 'unknown', 'fail', 'likely',
+      'Signature or era rejected', 'Possible causes include an unrecognized birth block, mismatched runtime or malformed signature.',
+      ['Compare genesis, finalized runtime and the original transaction era. Treat RPC lag as a hypothesis until corroborated.']);
   }
-
-  // 3. Turn tariff exceeds escrow
-  if (/turn tariff exceeds escrow/i.test(combined)) {
-    findings.push(finding({
-      code: 'TURN_TARIFF_EXCEEDS_ESCROW',
-      category: 'offers',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Channel escrow is smaller than single-turn force-settle tariff',
-      summary: 'A miner signed a tiny minEscrow (e.g., ~2e10 planck), so basePerTurn + pricePerGn * gN exceeded channel escrow.',
-      recommendations: [
-        'Never use raw offer.minEscrow directly; size escrow >= max(minEscrow, turnTariffBound, feeScaledMinEscrow).',
-        'Recover locked escrow via computeChannel.timeout after maxDuration.',
-      ],
-    }));
+  if (/\b(?:INCLUSION_UNCONFIRMED|TransactionUnconfirmedError)\b|transaction.{0,80}unconfirmed/i.test(text)) {
+    add('TRANSACTION_INCLUSION_UNKNOWN', 'channel', 'unknown', 'warn', 'unknown',
+      'Transaction inclusion is unconfirmed', 'The transaction may still have landed.',
+      ['Reconcile the transaction hash, finalized channel state and the original era before any retry.']);
   }
-
-  // 4. Faucet definitive refusal (faucet_busy, signing_held, transfer_failed)
-  if (/\b(?:faucet_busy|signing_held|transfer_failed|transfer_preparation_failed)\b/i.test(combined)) {
-    const retryMatch = /(?:retry_after_seconds|retryAfterSeconds|Retry-After)["':=\s]+([0-9]+)/i.exec(combined);
-    findings.push(finding({
-      code: 'FAUCET_DEFINITIVE_REFUSAL',
-      category: 'faucet',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Faucet definitively refused claim request',
-      summary: 'Faucet refused the request (e.g. 503 faucet_busy queue full or signing_held). No FLOP was queued or paid.',
-      evidence: { retryAfterHintSeconds: retryMatch ? Number(retryMatch[1]) : null },
-      recommendations: [
-        'Back off exponentially (do not hammer every second even if Retry-After says 1s).',
-        'Generate a NEW higher claim nonce and fresh signature for the next attempt.',
-        'Run `flop-doctor faucet` to inspect live faucet lane status.',
-      ],
-    }));
+  if (/turn \d+ timed out after \d+ms/i.test(text)) {
+    add('TURN_TIMEOUT_60S', 'channel', 'upstream', 'fail', 'confirmed',
+      'Inference turn exceeded its timeout', 'The caller reports that no verified turn was returned before its deadline.',
+      ['Check miner readiness and workload size. Inspect a known channel for finalized recovery eligibility.']);
   }
-
-  // 5. Faucet ambiguous / queued outcome
-  if (/\b(?:grant_pending|retry_later)\b/i.test(combined)) {
-    findings.push(finding({
-      code: 'FAUCET_AMBIGUOUS_PENDING',
-      category: 'faucet',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: 'Faucet grant may already be queued (ambiguous outcome)',
-      summary: 'Response indicates grant_pending / retry_later. Submitting a new nonce could double-request or collide.',
-      recommendations: [
-        'Reconcile finalized balances.Transfer events from the faucet signer first.',
-        'If no grant landed and resubmission is needed, reuse the SAME signed request and SAME claim nonce.',
-      ],
-    }));
+  if (/RUNTIME_INCOMPATIBLE|RUNTIME_UNQUALIFIED|Unsupported runtime spec version/i.test(text)) {
+    add('RUNTIME_SDK_INCOMPATIBLE', 'runtime', 'compatibility', 'fail', 'confirmed',
+      'SDK reported an incompatible runtime', 'The loaded release rejected the active runtime version.',
+      ['Compare the installed release and exact runtime allowlist with flop-doctor runtime --check-dir.']);
   }
-
-  // 6. Sponsor-only health false negative
-  if (/sponsor/i.test(combined) && /daily_limit_reached/i.test(combined)) {
-    findings.push(finding({
-      code: 'FAUCET_SPONSOR_HEALTH_FALSE_NEGATIVE',
-      category: 'faucet',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: 'Faucet /health ready=false caused by sponsor lane, not agent lane',
-      summary: 'Miner/validator sponsor lanes hit daily_limit_reached, causing generic /health ready=false even while the agent faucet is open.',
-      recommendations: ['Check `flop-doctor faucet` to verify agentLaneReady separately from sponsor funding.'],
-    }));
+  if (/timeout not yet due/i.test(text)) {
+    add('RECOVERY_TIMEOUT_NOT_DUE', 'channel', 'configuration', 'warn', 'confirmed',
+      'Timeout recovery was attempted before eligibility', 'The channel timeout requires a block beyond the open deadline.',
+      ['Inspect the channel with flop-doctor channel and recheck at the reported finalized height.']);
   }
-
-  // 7. Bad signature / mortal era / load-balanced RPC lag
-  if (/bad signature|Invalid Transaction|AncientBirthBlock|stale.*era/i.test(combined)) {
-    findings.push(finding({
-      code: 'BAD_SIGNATURE_MORTAL_ERA',
-      category: 'network',
-      severity: 'fail',
-      confidence: 'likely',
-      title: 'Transaction rejected as bad signature or ancient mortal era',
-      summary: 'Load-balanced RPC nodes may lag behind the newest best/finalized block, causing mortal era birth hash lookups to fail.',
-      recommendations: [
-        'Anchor mortal eras at finalizedHead - 16 blocks with period 64 (not at best block).',
-        'Check `flop-doctor network` for finality lag before signing.',
-      ],
-    }));
+  if (/\b(?:RPC unreachable|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network_unavailable)\b/i.test(text)) {
+    add('RPC_TRANSPORT_UNAVAILABLE', 'network', 'unknown', 'fail', 'likely',
+      'RPC or HTTP transport failed', 'The error alone does not isolate a client, DNS, transport or upstream availability issue.',
+      ['Run flop-doctor network. Reconcile any uncertain write separately before retrying it.']);
   }
-
-  // 8. 60s Turn timeout
-  if (/turn \d+ timed out after \d+ms/i.test(combined)) {
-    findings.push(finding({
-      code: 'TURN_TIMEOUT_60S',
-      category: 'channel',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Miner inference turn exceeded SDK 60s turn timeout',
-      summary: 'The miner did not complete and return a verified turn within the SDK timeout window.',
-      recommendations: [
-        'Cap output length (e.g. maxTokens <= 640) or choose a faster miner/smaller model.',
-        'Wait for channel maxDuration and run `flop-doctor channel <id>` to confirm timeout refund eligibility.',
-      ],
-    }));
+  if (/\bpayment_required\b|Direct public payment-proof settlement is not enabled/i.test(text) && !isOpen) {
+    add('GATEWAY_PAYMENT_ADMISSION', 'network', 'configuration', 'warn', 'likely',
+      'Gateway request hit a payment or admission requirement',
+      'Gateway access credentials and direct wallet-funded miner sessions follow different admission paths.',
+      ['Check the current official gateway access model and use flop-doctor offers to inspect direct wallet-funded candidates.']);
   }
-
-  // 9. Runtime / SDK incompatibility
-  if (/RUNTIME_INCOMPATIBLE|RUNTIME_UNQUALIFIED|Unsupported runtime spec version/i.test(combined)) {
-    findings.push(finding({
-      code: 'RUNTIME_SDK_INCOMPATIBLE',
-      category: 'runtime',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'SDK / CLI is incompatible with live chain runtime specVersion',
-      summary: 'Chain runtime upgraded past the SDK SUPPORTED_SPEC_VERSIONS allowlist.',
-      recommendations: [
-        'Run `flop-doctor runtime --check-dir <project>` to compare your installed SDK against the live runtime.',
-        'Upgrade @flop-labs/sdk / @flop-labs/cli to a release supporting the active specVersion.',
-      ],
-    }));
-  }
-
-  // 10. Recovery timeout not yet due
-  if (/timeout not yet due/i.test(combined)) {
-    findings.push(finding({
-      code: 'RECOVERY_TIMEOUT_NOT_DUE',
-      category: 'channel',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: 'Channel timeout recovery attempted before maxDuration elapsed',
-      summary: 'Chain rejected computeChannel.timeout because current block <= openedAt + maxDuration.',
-      recommendations: [
-        'Run `flop-doctor channel <channelId>` to see the exact deadlineBlock and remaining blocks.',
-        'Note: SDK >= 0.14.1 defaults maxDurationSeconds to 3600 blocks unless set explicitly.',
-      ],
-    }));
-  }
-
-  // 11. RPC / transport failures
-  if (/\b(?:RPC unreachable|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|HTTP 429|fetch failed|network_unavailable)\b/i.test(combined)) {
-    findings.push(finding({
-      code: 'RPC_TRANSPORT_UNAVAILABLE',
-      category: 'network',
-      severity: 'fail',
-      confidence: 'likely',
-      title: 'RPC or HTTP transport failure',
-      summary: 'Network request timed out, disconnected, or was rate-limited (HTTP 429).',
-      recommendations: [
-        'Prefer WSS RPC (wss://testnet.flop.network/) with bounded retries for idempotent reads.',
-        'If a signed write failed with an ambiguous transport error, reconcile finalized chain state before retrying.',
-      ],
-    }));
-  }
-
-  // 12. Rollover / voucher rules
-  if (/rolloverRequiresSpend|voucher campaign inactive/i.test(combined)) {
-    findings.push(finding({
-      code: 'VOUCHER_OR_ROLLOVER_RULE',
-      category: 'vouchers',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Faucet rolloverRequiresSpend or voucher campaign cutoff gate triggered',
-      summary: 'Faucet refills require a finalized spend from the prior grant, and vouchers require finalized settlement >= RetainedMint.Cutoff.',
-      recommendations: ['Run `flop-doctor wallet <address>` and `flop-doctor faucet --address <address>`.'],
-    }));
-  }
-
   if (!findings.length) {
-    findings.push(finding({
-      code: 'UNCLASSIFIED_ERROR',
-      category: 'diagnose',
-      severity: 'warn',
-      confidence: 'unknown',
-      title: 'Unrecognized FLOP error pattern',
-      summary: 'No known FLOP failure signature matched the provided input.',
-      evidence: { preview: sanitizeText(combined, 200) },
-      recommendations: [
-        'Run `flop-doctor check` for live network, faucet, runtime, and offer state.',
-        'If a channel ID or transaction is involved, inspect it with `flop-doctor channel <channelId>`.',
-      ],
-    }));
+    add(text ? 'UNCLASSIFIED_ERROR' : 'EMPTY_ERROR_INPUT', 'diagnose', text ? 'unknown' : 'configuration', 'warn', 'unknown',
+      text ? 'No recognized failure reason' : 'No error text provided',
+      'Provide redacted service reason codes and nested causes, or run flop-doctor check for live evidence.');
   }
-
-  return {
-    findings,
-    data: {
-      matchedCodes: findings.map(f => f.code),
-      segmentCount: segments.length,
-    },
-    errors: [],
-  };
+  return { findings, data: { matchedCodes: findings.map(item => item.code), segmentCount: segments.length }, errors: [] };
 }

@@ -1,387 +1,249 @@
-// Miner offer discovery, escrow sizing, tariff bound checking, fee-congestion impact, and safe optional health probes.
-
+import { hexToU8a } from '@polkadot/util';
+import { decodeAddress } from '@polkadot/util-crypto';
 import { finding } from '../model.mjs';
-import { formatFlop, formatMultiplier, PLANCK, sanitizeText, toPlanck } from '../format.mjs';
-import { UnsafeUrlError, validateExternalUrl } from '../net.mjs';
+import { formatFlop, sanitizeText, toPlanck } from '../format.mjs';
+import { parseExternalUrl } from '../net.mjs';
 
-const DEFAULT_FEE_ALLOWANCE_PLANCK = 30_000_000_000_000_000n; // 0.03 FLOP margin
-const DEFAULT_GN_PER_TOKEN = 1000n;
-const DEFAULT_PRICE_PER_GN = 20_000_000_000n;
+const HEX32 = /^0x[0-9a-f]{64}$/i;
+const HEX64 = /^0x[0-9a-f]{128}$/i;
+const PAGE_SIZE = 50;
+const EXPIRY_MARGIN = 30n;
 
-/**
- * Compute upper bound of one-turn force-settle tariff:
- * basePerTurn + pricePerGn * gnPerToken * (promptBytes + maxTokens)
- */
-export function turnTariffBound({
-  basePerTurn = 1n,
-  pricePerGn = DEFAULT_PRICE_PER_GN,
-  promptBytes = 1024,
-  maxTokens = 640,
-  gnPerToken = DEFAULT_GN_PER_TOKEN,
-}) {
-  return BigInt(basePerTurn) + BigInt(pricePerGn) * BigInt(gnPerToken) * BigInt(promptBytes + maxTokens);
+function unsigned(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  if (typeof value === 'string' && /^\d{1,39}$/.test(value)) return BigInt(value);
+  throw new Error('Expected an exact unsigned offer quantity');
 }
 
-/** Evaluate a single offer against signed minEscrow, turn tariff bound, and chain fee multiplier. */
-export function evaluateOffer({
-  offer,
-  feeMultiplier = PLANCK,
-  basePerTurn = 1n,
-  pricePerGn = DEFAULT_PRICE_PER_GN,
-  promptBytes = 1024,
-  maxTokens = 640,
-  gnPerToken = DEFAULT_GN_PER_TOKEN,
-  budgetPlanck = null,
-  feeAllowancePlanck = DEFAULT_FEE_ALLOWANCE_PLANCK,
-}) {
-  const signedMinEscrow = BigInt(offer.minEscrow);
-  const tariffBound = turnTariffBound({ basePerTurn, pricePerGn, promptBytes, maxTokens, gnPerToken });
-  const feeScaledMinEscrow = feeMultiplier > PLANCK
-    ? (signedMinEscrow * feeMultiplier + PLANCK - 1n) / PLANCK
-    : signedMinEscrow;
-  const baseRequired = signedMinEscrow > tariffBound ? signedMinEscrow : tariffBound;
-  const recommendedEscrow = feeScaledMinEscrow > baseRequired ? feeScaledMinEscrow : baseRequired;
-  const maxEscrow = budgetPlanck !== null
-    ? (budgetPlanck > feeAllowancePlanck ? budgetPlanck - feeAllowancePlanck : 0n)
-    : null;
-  const fitsAtNormalFees = maxEscrow === null ? null : baseRequired <= maxEscrow;
-  const fitsBudget = maxEscrow === null ? null : recommendedEscrow <= maxEscrow;
+export function turnTariffBound({ basePerTurn, pricePerGn, promptBytes, maxTokens, gnPerToken = 1000n }) {
+  return basePerTurn + pricePerGn * gnPerToken * BigInt(promptBytes + maxTokens);
+}
+
+export function evaluateOffer({ minEscrow, tariffEstimate = null, budget = null }) {
+  const escrow = tariffEstimate !== null && tariffEstimate > minEscrow ? tariffEstimate : minEscrow;
   return {
-    signedMinEscrow,
-    tariffBound,
-    feeScaledMinEscrow,
-    recommendedEscrow,
-    maxEscrow,
-    fitsAtNormalFees,
-    fitsBudget,
-    signedMinBelowTariff: signedMinEscrow < tariffBound,
+    escrow,
+    signedMinBelowTariff: tariffEstimate !== null && minEscrow < tariffEstimate,
+    escrowFitsBudget: budget === null ? null : escrow <= budget,
   };
 }
 
-function parseOfferRow(row, finalizedNumber) {
-  const offer = row?.offer ?? row;
-  if (!offer || typeof offer !== 'object') return null;
-  const miner = sanitizeText(offer.miner ?? row?.miner, 80);
-  const endpoint = sanitizeText(row?.endpoint ?? offer.endpoint, 240);
-  const modelHash = sanitizeText(offer.modelHash ?? row?.model_hash ?? row?.modelHash, 80).toLowerCase();
-  const slug = sanitizeText(row?.model_slug ?? row?.modelSlug ?? offer.modelSlug ?? modelHash.slice(0, 12), 80);
-  if (!miner || !endpoint || !/^0x[0-9a-f]{64}$/.test(modelHash)) return null;
-  if (offer.forward === true) return null;
-  let minEscrow, expiry, maxDuration;
-  try {
-    minEscrow = BigInt(offer.minEscrow);
-    expiry = BigInt(offer.expiry);
-    maxDuration = BigInt(offer.maxDuration ?? 0);
-  } catch {
-    return null;
-  }
-  if (minEscrow <= 0n || expiry <= finalizedNumber) return null;
-  return {
-    miner,
-    endpoint,
-    modelHash,
-    slug,
-    minEscrow,
-    expiry,
-    maxDuration,
-    nonce: sanitizeText(offer.nonce, 40),
-  };
+function parseOffer(row, bestNumber) {
+  const raw = row?.offer;
+  if (!raw || raw.forward || typeof raw.miner !== 'string' || !HEX32.test(raw.modelHash)) return null;
+  const minEscrow = unsigned(raw.minEscrow);
+  const expiry = unsigned(raw.expiry);
+  const maxDuration = unsigned(raw.maxDuration);
+  const nonce = unsigned(raw.nonce);
+  if (minEscrow <= 0n || maxDuration <= 0n || expiry <= bestNumber + EXPIRY_MARGIN) return null;
+  return { ...raw, minEscrow, expiry, maxDuration, nonce, modelHash: raw.modelHash.toLowerCase() };
+}
+
+function validSignature(offer, signature, genesis, sdk) {
+  if (!HEX64.test(signature) || !HEX32.test(offer.enclaveKey) ||
+      ![offer.precision, offer.maxTurns, offer.reattestEvery, offer.capacityHint].every(Number.isSafeInteger)) return false;
+  const message = sdk.sessionOfferMessage(hexToU8a(genesis), {
+    ...offer, modelHash: hexToU8a(offer.modelHash), enclaveKey: hexToU8a(offer.enclaveKey),
+  });
+  return sdk.verify(decodeAddress(offer.miner), message, hexToU8a(signature));
 }
 
 export async function checkOffers({
-  provider,
-  profile,
-  indexers = null,
-  budgetFlop = null,
-  modelFilter = null,
-  promptBytes = 1024,
-  maxTokens = 640,
-  probeMiners = false,
-  lookup,
+  provider, profile, indexers = null, budgetFlop = null, modelFilter = null,
+  promptBytes = 1024, maxTokens = 640, probeMiners = false,
 }) {
   const findings = [];
   const errors = [];
   const data = {};
-
+  const add = (code, severity, title, summary, recommendations = [], confidence = 'confirmed') =>
+    findings.push(finding({ code, category: 'offers', severity, confidence, title, summary, recommendations }));
+  const result = { findings, data, errors };
+  const feeds = indexers ?? profile.defaultIndexers;
+  if (!feeds.length) {
+    add('NO_INDEXERS_CONFIGURED', 'info', 'No default offer feed for this network',
+      'An explicitly selected HTTPS feed can be inspected with --indexer.');
+    return result;
+  }
   let snapshot;
   try {
     snapshot = await provider.getSnapshot();
-  } catch (error) {
-    errors.push({ source: 'rpc', fatal: true, message: sanitizeText(error?.message, 200) });
-    return { findings, data, errors };
+  } catch {
+    errors.push({ source: 'rpc', fatal: true, message: 'Finalized chain state was unavailable for offer comparison.' });
+    return result;
   }
   if (snapshot.genesisMismatch) {
-    findings.push(finding({
-      code: 'GENESIS_MISMATCH',
-      category: 'offers',
-      severity: 'fail',
-      confidence: 'confirmed',
-      title: 'Cannot evaluate offers due to RPC genesis mismatch',
-      summary: `Node genesis ${snapshot.observedGenesisHash} differs from ${snapshot.expectedGenesisHash}.`,
-      evidence: snapshot,
-    }));
-    return { findings, data, errors };
+    add('GENESIS_MISMATCH', 'fail', 'RPC genesis differs from the network pin',
+      'Offer signatures and on-chain facts are bound to the selected genesis.');
+    return result;
   }
 
-  let multiplier = PLANCK;
-  let multiplierSamples = 0;
-  try {
-    const fee = await provider.getFeeMultiplier(snapshot.finalizedNumber);
-    if (fee.median !== null) {
-      multiplier = fee.median;
-      multiplierSamples = fee.samples.length;
-    }
-  } catch (error) {
-    errors.push({ source: 'feeMultiplier', fatal: false, message: sanitizeText(error?.message, 160) });
-  }
-
-  const budgetPlanck = budgetFlop !== null && budgetFlop !== undefined ? toPlanck(budgetFlop) : null;
-  const activeIndexers = (indexers?.length ? indexers : profile.defaultIndexers) ?? [];
-  if (!activeIndexers.length) {
-    findings.push(finding({
-      code: 'NO_INDEXERS_CONFIGURED',
-      category: 'offers',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: 'No offer indexers configured',
-      summary: `Network profile ${profile.network} has no default indexer URLs. Pass --indexer <https-url> to inspect offers.`,
-    }));
-    return { findings, data, errors };
-  }
-
-  const rawOffers = [];
-  const indexerReports = [];
-  const unsafeEndpoints = [];
-
-  for (const indexerUrl of activeIndexers) {
-    const base = String(indexerUrl).replace(/\/$/, '');
-    const query = new URLSearchParams({
-      limit: '100',
-      offset: '0',
-      minExpiry: (snapshot.finalizedNumber + 30n).toString(),
-    });
+  const live = provider.sourceMode === 'live';
+  const sdk = live ? (await import('@flop-labs/sdk')).computeChannel : null;
+  if (sdk) await sdk.ready();
+  const budget = budgetFlop === null ? null : toPlanck(budgetFlop);
+  const filter = modelFilter?.toLowerCase();
+  const catalog = new Map();
+  if (filter && !HEX32.test(filter) && live) {
     try {
-      const res = await provider.fetchJson(`${base}/api/session-offers?${query.toString()}`);
-      const list = Array.isArray(res.data?.data) ? res.data.data : (Array.isArray(res.data) ? res.data : null);
-      if (!res.ok || !list) {
-        indexerReports.push({ indexer: base, ok: false, status: res.status, count: 0 });
-        errors.push({ source: `indexer:${base}`, fatal: false, message: `HTTP ${res.status} or invalid offer payload` });
+      const response = await provider.fetchJson(`${profile.gateway}/v1/models`);
+      if (!response.ok || !Array.isArray(response.data?.data)) throw new Error();
+      for (const model of response.data.data) {
+        const hash = model?.['x-flop']?.model_hash;
+        if (HEX32.test(hash) && typeof model.id === 'string' && model.id.toLowerCase().includes(filter)) {
+          catalog.set(hash.toLowerCase(), model.id);
+        }
+      }
+    } catch {
+      errors.push({ source: 'gateway', fatal: false, message: 'Could not resolve the model filter using the public catalog. Try a model hash.' });
+      return result;
+    }
+    if (!catalog.size) {
+      add('MODEL_FILTER_NO_MATCH', 'warn', 'Model filter matched no public catalog entry',
+        'Use a model hash to inspect identities outside the public catalog.');
+      return result;
+    }
+  }
+  const hashes = HEX32.test(filter) ? [filter] : [...catalog.keys()].slice(0, 4);
+  const tasks = feeds.flatMap(feed => (hashes.length ? hashes : [null]).map(hash => ({ feed, hash })));
+  const pages = await Promise.all(tasks.map(async ({ feed, hash }) => {
+    const url = new URL(`${feed.replace(/\/$/, '')}/api/session-offers`);
+    url.searchParams.set('limit', String(PAGE_SIZE));
+    url.searchParams.set('minExpiry', String(snapshot.bestNumber + EXPIRY_MARGIN + 1n));
+    if (hash) url.searchParams.set('model', hash);
+    try {
+      const response = await provider.fetchJson(url.href);
+      if (response.ok && Array.isArray(response.data?.data)) {
+        return { feed, hash, rows: response.data.data.slice(0, PAGE_SIZE),
+          hasMore: response.data.pagination?.hasMore === true || response.data.data.length >= PAGE_SIZE };
+      }
+    } catch {
+      // All unavailable responses use the same diagnostic and preserve partial results.
+    }
+    return { feed, hash, rows: null, hasMore: null };
+  }));
+
+  const selected = new Map();
+  let rejected = 0;
+  let unsafeEndpoints = 0;
+  for (const { feed, hash, rows } of pages) {
+    if (!rows) {
+      errors.push({ source: new URL(feed).origin, fatal: false, message: 'Offer feed unavailable or returned an unexpected payload.' });
+      continue;
+    }
+    for (const row of rows) {
+      let offer;
+      try {
+        offer = parseOffer(row, snapshot.bestNumber);
+        if (!offer || (hash && offer.modelHash !== hash) || (sdk && !validSignature(offer, row.minerSignature, snapshot.genesisHash, sdk))) {
+          rejected++;
+          continue;
+        }
+      } catch {
+        rejected++;
         continue;
       }
-      indexerReports.push({ indexer: base, ok: true, status: res.status, count: list.length });
-      for (const row of list.slice(0, 100)) {
-        const parsed = parseOfferRow(row, snapshot.finalizedNumber);
-        if (!parsed) continue;
-        if (modelFilter && !parsed.slug.toLowerCase().includes(String(modelFilter).toLowerCase())) continue;
-        // Validate untrusted miner endpoint URL before accepting or probing it
+      const slug = sanitizeText(catalog.get(offer.modelHash) ?? row.model_slug ?? row.modelSlug ?? offer.modelHash, 120);
+      if (filter && !hash && !slug.toLowerCase().includes(filter)) continue;
+      const advertised = row.venue?.endpoint ?? row.endpoint;
+      let endpoint = null;
+      if (advertised) {
         try {
-          await validateExternalUrl(parsed.endpoint, { protocols: ['https:'], lookup });
-        } catch (err) {
-          if (err instanceof UnsafeUrlError) {
-            unsafeEndpoints.push({ miner: parsed.miner, endpoint: parsed.endpoint, reason: err.message });
-            continue;
-          }
-          // DNS failure on an unprobed listing should not fail the whole scan, record safely
+          endpoint = parseExternalUrl(advertised).origin;
+        } catch {
+          unsafeEndpoints++;
         }
-        rawOffers.push({ ...parsed, indexer: base });
       }
-    } catch (error) {
-      indexerReports.push({ indexer: base, ok: false, error: sanitizeText(error?.message, 160), count: 0 });
-      errors.push({ source: `indexer:${base}`, fatal: false, message: sanitizeText(error?.message, 160) });
+      const key = `${offer.miner}|${offer.nonce}`;
+      if (!selected.has(key)) selected.set(key, { offer, slug, endpoint, feed });
     }
   }
 
-  // Deduplicate by miner + modelHash + endpoint + minEscrow
-  const dedup = new Map();
-  for (const item of rawOffers) {
-    const key = `${item.miner}|${item.modelHash}|${item.endpoint}|${item.minEscrow}`;
-    if (!dedup.has(key)) dedup.set(key, item);
-  }
-  const offers = [...dedup.values()];
-
-  if (unsafeEndpoints.length) {
-    findings.push(finding({
-      code: 'OFFER_ENDPOINT_UNSAFE',
-      category: 'offers',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: `Filtered ${unsafeEndpoints.length} offer(s) with unsafe or private miner endpoints`,
-      summary: 'One or more untrusted indexer rows advertised non-HTTPS, IP-literal, or private-network URLs and were rejected.',
-      evidence: { count: unsafeEndpoints.length, sample: unsafeEndpoints.slice(0, 3) },
-    }));
-  }
-
-  // Query on-chain modelRegistry info per unique modelHash
-  const modelCache = new Map();
-  for (const hash of new Set(offers.map(o => o.modelHash))) {
-    try {
-      modelCache.set(hash, await provider.getModelInfo(hash));
-    } catch {
-      modelCache.set(hash, null);
-    }
-  }
-
-  const evaluated = offers.map(offer => {
-    const modelInfo = modelCache.get(offer.modelHash) ?? null;
-    const pricePerGn = modelInfo?.pricePerGn ?? DEFAULT_PRICE_PER_GN;
-    const evalResult = evaluateOffer({
-      offer,
-      feeMultiplier: multiplier,
-      basePerTurn: snapshot.basePerTurn,
-      pricePerGn,
-      promptBytes,
-      maxTokens,
-      budgetPlanck,
-    });
-    return {
-      indexer: offer.indexer,
-      miner: offer.miner,
-      endpoint: offer.endpoint,
-      slug: offer.slug,
-      modelHash: offer.modelHash,
-      modelVerifiedOnChain: modelInfo?.verified ?? null,
-      expiryBlock: offer.expiry.toString(),
-      maxDurationBlocks: offer.maxDuration.toString(),
-      signedMinEscrowFlop: formatFlop(evalResult.signedMinEscrow, 6),
-      tariffBoundFlop: formatFlop(evalResult.tariffBound, 6),
-      feeScaledMinEscrowFlop: formatFlop(evalResult.feeScaledMinEscrow, 6),
-      recommendedEscrowFlop: formatFlop(evalResult.recommendedEscrow, 4),
-      signedMinBelowTariff: evalResult.signedMinBelowTariff,
-      fitsAtNormalFees: evalResult.fitsAtNormalFees,
-      fitsBudget: evalResult.fitsBudget,
-      _eval: evalResult,
+  const modelReads = new Map();
+  const minerReads = new Map();
+  async function inspect({ offer, slug, endpoint, feed }) {
+    const memo = async (cache, key, read) => {
+      if (!cache.has(key)) cache.set(key, Promise.resolve().then(read).catch(() => null));
+      return cache.get(key);
     };
-  });
-
-  evaluated.sort((a, b) =>
-    (a._eval.recommendedEscrow < b._eval.recommendedEscrow ? -1 : a._eval.recommendedEscrow > b._eval.recommendedEscrow ? 1 : 0)
-  );
-
-  // Optional bounded read-only miner endpoint probe (never /session/open)
-  if (probeMiners && evaluated.length) {
-    const uniqueHosts = [];
-    const seenOrigins = new Set();
-    for (const item of evaluated) {
-      const origin = new URL(item.endpoint).origin;
-      if (!seenOrigins.has(origin)) {
-        seenOrigins.add(origin);
-        uniqueHosts.push(origin);
-      }
-      if (uniqueHosts.length >= 5) break;
+    const [model, miner, nonceUnused] = await Promise.all([
+      memo(modelReads, offer.modelHash, () => provider.getModelInfo(offer.modelHash)),
+      live ? memo(minerReads, offer.miner, () => provider.getMinerInfo(offer.miner, sdk)) : null,
+      live ? provider.isOfferNonceUnused(offer.miner, offer.nonce).catch(() => null) : null,
+    ]);
+    const price = model?.pricePerGn;
+    const tariffEstimate = price > 0n && snapshot.basePerTurn !== null
+      ? turnTariffBound({ basePerTurn: snapshot.basePerTurn, pricePerGn: price, promptBytes, maxTokens }) : null;
+    const evaluation = evaluateOffer({ minEscrow: offer.minEscrow, tariffEstimate, budget });
+    let feeProfileMatches = null;
+    if (live) {
+      try { feeProfileMatches = (await provider.getOfferFeeProfile(sdk)) === offer.feeProfile; }
+      catch { /* runtime profile unavailable */ }
     }
-    const probeMap = new Map();
-    await Promise.all(uniqueHosts.map(async origin => {
+    return {
+      feed: new URL(feed).origin, miner: offer.miner, modelHash: offer.modelHash, slug, endpoint,
+      signatureVerified: live ? true : null, nonceUnused, feeProfileMatches,
+      maxTurnsAccepted: live && snapshot.maxSettlementTurns !== null
+        ? offer.maxTurns > 0 && offer.maxTurns <= snapshot.maxSettlementTurns : null,
+      modelVerified: model?.verified ?? null, minerCalibration: miner,
+      expiryBlock: String(offer.expiry), maxDurationBlocks: String(offer.maxDuration),
+      signedMinEscrowRaw: String(offer.minEscrow), signedMinEscrowFlop: formatFlop(offer.minEscrow, 18),
+      tariffEstimateRaw: tariffEstimate?.toString() ?? null,
+      estimatedEscrowRaw: String(evaluation.escrow), ...evaluation, escrow: undefined,
+    };
+  }
+
+  // Process independent chain reads in small batches and bound each invocation.
+  const offers = [];
+  const bounded = [...selected.values()].slice(0, PAGE_SIZE);
+  for (let offset = 0; offset < bounded.length; offset += 10) {
+    offers.push(...await Promise.all(bounded.slice(offset, offset + 10).map(inspect)));
+  }
+  offers.sort((a, b) => BigInt(a.estimatedEscrowRaw) < BigInt(b.estimatedEscrowRaw) ? -1
+    : BigInt(a.estimatedEscrowRaw) > BigInt(b.estimatedEscrowRaw) ? 1 : 0);
+
+  if (probeMiners) {
+    // Optional reachability only. URL ownership and session readiness require SDK evidence.
+    const endpoints = [...new Set(offers.map(offer => offer.endpoint).filter(Boolean))].slice(0, 3);
+    data.minerHealth = await Promise.all(endpoints.map(async endpoint => {
       try {
-        const res = await provider.fetchJson(`${origin}/health`, { timeoutMs: 8_000, maxBytes: 32 * 1024 });
-        probeMap.set(origin, { reachable: res.status < 500, httpStatus: res.status, latencyMs: res.latencyMs });
-      } catch (error) {
-        probeMap.set(origin, { reachable: false, error: sanitizeText(error?.message, 120) });
+        const response = await provider.fetchJson(`${endpoint}/health`, { timeoutMs: 8000, maxBytes: 32768 });
+        return { endpoint, status: response.status, reachable: true };
+      } catch {
+        return { endpoint, status: null, reachable: false };
       }
     }));
-    for (const item of evaluated) {
-      const origin = new URL(item.endpoint).origin;
-      if (probeMap.has(origin)) item.probe = probeMap.get(origin);
-    }
   }
 
-  const publicOffers = evaluated.map(({ _eval, ...rest }) => rest);
+  data.offers = offers;
+  const withinBudget = offers.filter(offer => offer.escrowFitsBudget === true).length;
   data.offersSummary = {
-    finalizedBlock: snapshot.finalizedNumber.toString(),
-    feeMultiplier: formatMultiplier(multiplier, 2),
-    feeMultiplierSamples: multiplierSamples,
-    budgetFlop: budgetPlanck !== null ? formatFlop(budgetPlanck, 4) : null,
-    indexers: indexerReports,
-    totalOffers: publicOffers.length,
+    totalOffers: offers.length, rejected, withinBudget, failedPages: errors.length,
+    partial: pages.some(page => page.hasMore !== false) || selected.size > PAGE_SIZE || catalog.size > 4,
+    budgetRaw: budget?.toString() ?? null, includesTransactionFees: false,
   };
-  data.offers = publicOffers.slice(0, 20);
-
-  if (!evaluated.length) {
-    const anyIndexerOk = indexerReports.some(r => r.ok);
-    findings.push(finding({
-      code: 'NO_LIVE_OFFERS',
-      category: 'offers',
-      severity: 'fail',
-      confidence: anyIndexerOk ? 'confirmed' : 'unknown',
-      title: anyIndexerOk ? 'No active unexpired offers found' : 'Could not fetch offers from any indexer',
-      summary: anyIndexerOk
-        ? `Indexer(s) returned 0 unexpired offers${modelFilter ? ` matching model "${sanitizeText(modelFilter, 40)}"` : ''}.`
-        : 'All configured offer indexers failed or were unreachable.',
-      evidence: data.offersSummary,
-      recommendations: anyIndexerOk
-        ? ['Wait for miners to publish fresh signed offers or broaden the --model filter.']
-        : ['Check indexer connectivity or supply another public indexer via --indexer.'],
-    }));
-    return { findings, data, errors };
-  }
-
-  const nearZero = evaluated.filter(o => o.signedMinBelowTariff);
-  if (nearZero.length) {
-    findings.push(finding({
-      code: 'OFFER_SIGNED_MIN_BELOW_TARIFF',
-      category: 'offers',
-      severity: 'warn',
-      confidence: 'confirmed',
-      title: `${nearZero.length} offer(s) have signed minEscrow below single-turn tariff bound`,
-      summary: `Using raw offer minEscrow (lowest: ${nearZero[0].signedMinEscrowFlop} FLOP) fails with "turn tariff exceeds escrow". Raise escrow to at least ${nearZero[0].tariffBoundFlop} FLOP.`,
-      evidence: { count: nearZero.length, exampleMiner: nearZero[0].miner, signedMinEscrowFlop: nearZero[0].signedMinEscrowFlop, tariffBoundFlop: nearZero[0].tariffBoundFlop },
-      recommendations: [
-        'Size channel escrow as max(minEscrow, turnTariffBound, feeScaledMinEscrow) instead of trusting raw offer.minEscrow.',
-      ],
-    }));
-  }
-
-  const cheapest = publicOffers[0];
-  if (budgetPlanck !== null) {
-    const viable = evaluated.filter(o => o.fitsBudget);
-    const viableNormal = evaluated.filter(o => o.fitsAtNormalFees);
-    if (viable.length) {
-      findings.push(finding({
-        code: 'OFFERS_VIABLE',
-        category: 'offers',
-        severity: 'ok',
-        confidence: 'confirmed',
-        title: `${viable.length} of ${evaluated.length} offer(s) fit your ${formatFlop(budgetPlanck, 2)} FLOP budget`,
-        summary: `Cheapest viable offer (${viable[0].slug}, miner ${viable[0].miner.slice(0, 10)}...) recommends ${viable[0].recommendedEscrowFlop} FLOP escrow at ${data.offersSummary.feeMultiplier}x chain fees.`,
-        evidence: { viableCount: viable.length, cheapestViable: publicOffers.find(o => o.fitsBudget) },
-      }));
-    } else if (viableNormal.length) {
-      findings.push(finding({
-        code: 'OFFERS_BLOCKED_BY_FEE_CONGESTION',
-        category: 'offers',
-        severity: 'fail',
-        confidence: 'confirmed',
-        title: 'Offers exceed budget due to current chain fee multiplier',
-        summary: `${viableNormal.length} offer(s) fit ${formatFlop(budgetPlanck, 2)} FLOP at 1.0x fees (signed min ${cheapest.signedMinEscrowFlop} FLOP), but at ${data.offersSummary.feeMultiplier}x fees miners typically demand ~${cheapest.feeScaledMinEscrowFlop} FLOP.`,
-        evidence: { budgetFlop: formatFlop(budgetPlanck, 2), feeMultiplier: data.offersSummary.feeMultiplier, cheapest },
-        recommendations: [
-          `Wait for chain fee multiplier to drop, or raise --budget above ${cheapest.recommendedEscrowFlop} FLOP.`,
-        ],
-      }));
-    } else {
-      findings.push(finding({
-        code: 'OFFERS_EXCEED_BUDGET',
-        category: 'offers',
-        severity: 'fail',
-        confidence: 'confirmed',
-        title: 'All live offers exceed your session budget',
-        summary: `Cheapest offer requires ${cheapest.recommendedEscrowFlop} FLOP escrow (signed min ${cheapest.signedMinEscrowFlop} FLOP), above your ${formatFlop(budgetPlanck, 2)} FLOP budget (after fee allowance).`,
-        evidence: { budgetFlop: formatFlop(budgetPlanck, 2), cheapest },
-        recommendations: [
-          `Increase session budget above ${cheapest.recommendedEscrowFlop} FLOP or wait for lower-minimum offers.`,
-        ],
-      }));
-    }
+  if (unsafeEndpoints) add('OFFER_ENDPOINT_UNSAFE', 'warn', 'Ignored unsafe advertised miner endpoints',
+    `${unsafeEndpoints} endpoint URL(s) failed public HTTPS validation.`);
+  if (errors.length === pages.length) {
+    add('OFFER_FEEDS_UNAVAILABLE', 'warn', 'No offer feed could be read', 'Offer availability is unknown.',
+      ['Retry the official mailbox or specify a trusted HTTPS feed.'], 'unknown');
+  } else if (!offers.length) {
+    add('NO_LIVE_OFFERS', 'warn', 'No matching offers in the sampled pages',
+      'Listings can be empty, paginated, stale, invalid or too near expiry. Check again with a model hash.');
   } else {
-    findings.push(finding({
-      code: 'OFFERS_DISCOVERED',
-      category: 'offers',
-      severity: 'ok',
-      confidence: 'confirmed',
-      title: `Found ${evaluated.length} active unexpired offer(s)`,
-      summary: `Cheapest recommended escrow is ${cheapest.recommendedEscrowFlop} FLOP (${cheapest.slug}) at ${data.offersSummary.feeMultiplier}x chain fees. Pass --budget <flop> to check cap affordability.`,
-      evidence: { count: evaluated.length, cheapest },
-    }));
+    add('OFFERS_DISCOVERED', 'info', `${offers.length} offer(s) examined`,
+      'Check nonce, model and calibration evidence, then use the official SDK to verify endpoint authorization and session readiness.');
   }
-
-  return { findings, data, errors };
+  if (offers.some(offer => offer.signedMinBelowTariff)) {
+    add('OFFER_SIGNED_MIN_BELOW_TARIFF', 'warn', 'A listed minimum falls below the estimated one-turn tariff',
+      'The estimate uses finalized market price and a workload proxy. Recheck actual metered G_n and any pinned channel price.', [], 'likely');
+  }
+  if (budget !== null && offers.length && !withinBudget) {
+    add('OFFERS_EXCEED_BUDGET', 'fail', 'Sampled escrow requirements exceed the configured budget',
+      'Comparison uses the published minimum and estimated one-turn tariff, with transaction fees excluded.',
+      ['Wait for an affordable offer or select another model. Keep a separate allowance for open and recovery fees.']);
+  } else if (withinBudget) {
+    add('OFFERS_ESCROW_WITHIN_BUDGET', 'info', `${withinBudget} sampled escrow estimate(s) fit the budget`,
+      'This comparison excludes transaction fees. Admission, endpoint readiness and current capacity require separate verification.');
+  }
+  return result;
 }

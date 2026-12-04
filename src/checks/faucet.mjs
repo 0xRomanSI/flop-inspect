@@ -68,8 +68,14 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
   const limits = limitsRes.data && typeof limitsRes.data === 'object' ? limitsRes.data : {};
   const health = healthRes.data && typeof healthRes.data === 'object' ? healthRes.data : {};
 
+  if (!chainRes.ok || !limitsRes.ok || !chain.genesisHash || !limits.faucet?.status) {
+    errors.push({ source: 'faucet', fatal: true, message: 'Missing or invalid faucet identity or limits response.' });
+    return { findings, data, errors };
+  }
+
   // Pin verification
-  if (profile.genesisHash && chain.genesisHash && String(chain.genesisHash).toLowerCase() !== profile.genesisHash.toLowerCase()) {
+  if (chain.network !== profile.network || String(chain.genesisHash).toLowerCase() !== profile.genesisHash ||
+      (limits.claimService?.genesisHash && String(limits.claimService.genesisHash).toLowerCase() !== profile.genesisHash)) {
     findings.push(finding({
       code: 'FAUCET_PIN_MISMATCH',
       category: 'faucet',
@@ -80,11 +86,14 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       evidence: { observed: sanitizeText(chain.genesisHash, 80), expected: profile.genesisHash },
       recommendations: ['Refuse signing faucet claims against an unpinned genesis hash.'],
     }));
+    return { findings, data, errors };
   }
 
   const faucetLimits = limits.faucet && typeof limits.faucet === 'object' ? limits.faucet : {};
   const agentLimits = faucetLimits.agent && typeof faucetLimits.agent === 'object' ? faucetLimits.agent : {};
-  if (profile.faucet.signer && faucetLimits.signer && faucetLimits.signer !== profile.faucet.signer) {
+  const signerMatches = Boolean(profile.faucet.signer && faucetLimits.signer === profile.faucet.signer &&
+    (!health.signer || health.signer === profile.faucet.signer));
+  if (!signerMatches) {
     findings.push(finding({
       code: 'FAUCET_SIGNER_MISMATCH',
       category: 'faucet',
@@ -108,13 +117,14 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     .filter(([, dep]) => dep && typeof dep === 'object' && dep.ok === false)
     .map(([name]) => sanitizeText(name, 40))
     .sort();
-  const signingHeld = deps.signing?.held === true;
+  const signingHeld = health.signing?.held === true || deps.signing?.held === true;
   const sponsorOnlyGap = failing.length === 1 && failing[0] === 'funding' && isSponsorOnlyFundingGap(deps.funding);
   const laneStatus = sanitizeText(faucetLimits.status, 40) || 'unknown';
   const healthReady = healthRes.status === 200 && health.live === true && health.ready === true && !failing.length && !signingHeld;
-  const agentLaneReady = (healthReady || (healthRes.status === 200 && health.live === true && !signingHeld && sponsorOnlyGap))
+  const agentLaneReady = signerMatches && faucetLimits.funded !== false && limits.claimService?.indexerReady !== false && (healthReady || (healthRes.status === 200 && health.live === true && !signingHeld && sponsorOnlyGap))
     && laneStatus === 'open' && fresh;
 
+  const numberOrNull = value => /^\d{1,30}(?:\.\d{1,18})?$/.test(String(value)) ? value : null;
   data.faucet = {
     url: base,
     httpHealthStatus: healthRes.status,
@@ -125,12 +135,17 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     sponsorOnlyGap,
     failingDependencies: failing,
     signingHeld,
+    signerMatches,
+    pendingGrants: numberOrNull(faucetLimits.pendingGrants),
+    minimumRefillSpendFlop: numberOrNull(agentLimits.minimumRefillSpendFlop),
+    indexerReady: limits.claimService?.indexerReady === false ? false : deps.indexer?.ok ?? null,
+    remainingDailyFlop: numberOrNull(faucetLimits.dailyCap?.remainingFlop),
     fresh,
     ageSeconds,
-    grantFlop: agentLimits.grantFlop ?? profile.faucet.grantFlop ?? null,
-    refillFlop: agentLimits.refillFlop ?? profile.faucet.refillFlop ?? null,
-    rolling24hCapFlop: agentLimits.rolling24hCapFlop ?? profile.faucet.rolling24hCapFlop ?? null,
-    rolloverRequiresSpend: agentLimits.rolloverRequiresSpend ?? null,
+    grantFlop: numberOrNull(agentLimits.grantFlop) ?? profile.faucet.grantFlop ?? null,
+    refillFlop: numberOrNull(agentLimits.refillFlop) ?? profile.faucet.refillFlop ?? null,
+    rolling24hCapFlop: numberOrNull(agentLimits.rolling24HourCapFlop) ?? profile.faucet.rolling24hCapFlop ?? null,
+    rolloverRequiresSpend: typeof agentLimits.rolloverRequiresSpend === 'boolean' ? agentLimits.rolloverRequiresSpend : null,
     hasChatStarter: Boolean(agentLimits.chatStarter || limits.chatStarter),
   };
 
@@ -141,11 +156,11 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       severity: 'fail',
       confidence: 'confirmed',
       title: 'Faucet signing is currently held',
-      summary: 'Faucet /health reports dependencies.signing.held = true; claims will not be signed or distributed.',
+      summary: 'Faucet /health reports that signing is on hold.',
       evidence: data.faucet,
       recommendations: ['Wait until dependencies.signing.held clears before sending a faucet claim.'],
     }));
-  } else if (sponsorOnlyGap && laneStatus === 'open') {
+  } else if (sponsorOnlyGap && agentLaneReady && health.ready === false) {
     findings.push(finding({
       code: 'FAUCET_SPONSOR_EXHAUSTED_AGENT_OPEN',
       category: 'faucet',
@@ -153,20 +168,20 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       confidence: 'confirmed',
       title: 'Faucet /health reports ready=false due to sponsor quota, but agent lane is open',
       summary: 'Generic /health checks show ready=false because miner/validator sponsor quotas reached daily_limit_reached. The agent faucet lane itself is open.',
-      evidence: { failingDependencies: failing, funding: deps.funding, agentLaneReady },
+      evidence: { failingDependencies: failing, agentLaneReady },
       recommendations: [
         'Do not treat sponsor daily_limit_reached as an agent faucet outage; agent claim readiness depends on the agent lane and server queue.',
-        'If a signed claim returns 503 faucet_busy, back off exponentially and generate a NEW higher claim nonce for the next attempt.',
+        'A healthy lane can still return faucet_busy. Follow the service retry interval and bounded backoff.',
       ],
     }));
-  } else if (failing.length > 0 || healthRes.status !== 200 || health.live !== true) {
+  } else if (!healthReady || limits.claimService?.indexerReady === false) {
     findings.push(finding({
       code: 'FAUCET_HEALTH_DEGRADED',
       category: 'faucet',
       severity: 'fail',
       confidence: 'confirmed',
       title: 'Faucet health check failing',
-      summary: `Faucet /health returned HTTP ${healthRes.status} (live=${health.live}, ready=${health.ready}, failing=${failing.join(',') || 'none'}).`,
+      summary: `Faucet /health returned HTTP ${healthRes.status} (live=${health.live === true}, ready=${health.ready === true}, failing=${failing.join(',') || 'none'}).`,
       evidence: data.faucet,
       recommendations: ['Wait for failing faucet dependencies to recover before claiming.'],
     }));
@@ -205,8 +220,16 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       severity: 'ok',
       confidence: 'confirmed',
       title: 'Faucet agent lane is open and healthy',
-      summary: `Faucet /health and /limits report open and fresh (first grant ${data.faucet.grantFlop} FLOP, refill ${data.faucet.refillFlop} FLOP, 24h cap ${data.faucet.rolling24hCapFlop} FLOP).`,
+      summary: `The public status is open and fresh. The service decides address eligibility and queue admission when it receives a claim.`,
       evidence: data.faucet,
+    }));
+  }
+
+  if (faucetLimits.funded === false) {
+    findings.push(finding({
+      code: 'FAUCET_FUNDING_LOW', category: 'faucet', severity: 'warn', confidence: 'confirmed',
+      title: 'Faucet reports insufficient funding',
+      summary: 'The limits snapshot reports funded=false. Recheck the latest public status before relying on a grant.',
     }));
   }
 
@@ -225,6 +248,15 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
   // Optional wallet-specific faucet eligibility assessment
   if (address) {
     try {
+      const snapshot = await provider.getSnapshot();
+      if (snapshot.genesisMismatch) {
+        findings.push(finding({
+          code: 'GENESIS_MISMATCH', category: 'faucet', severity: 'fail', confidence: 'confirmed',
+          title: 'RPC genesis differs from the faucet network pin',
+          summary: 'Address-specific checks require the matching finalized chain.',
+        }));
+        return { findings, data, errors };
+      }
       const wallet = await provider.getWalletState(address);
       if (wallet) {
         data.walletFaucetEligibility = {
@@ -233,28 +265,15 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
           nonce: wallet.nonce.toString(),
           rolloverRequiresSpend: data.faucet.rolloverRequiresSpend,
         };
-        if (wallet.free === 0n && wallet.nonce === 0n) {
+        if (!wallet.accountExists) {
           findings.push(finding({
-            code: 'FAUCET_ELIGIBLE_FIRST_GRANT',
+            code: 'FAUCET_ADDRESS_WITHOUT_ACCOUNT',
             category: 'faucet',
             severity: 'ok',
             confidence: 'likely',
-            title: 'Wallet appears eligible for first faucet grant',
-            summary: `Wallet has 0 FLOP and nonce 0. Server still enforces IP/rate limits and queue capacity (503 faucet_busy).`,
+            title: 'No finalized account found for this address',
+            summary: `Account storage alone cannot establish previous grants, claim eligibility, rate limits or queue capacity.`,
             evidence: data.walletFaucetEligibility,
-          }));
-        } else if (wallet.free > 0n && wallet.nonce === 0n && data.faucet.rolloverRequiresSpend === true) {
-          findings.push(finding({
-            code: 'FAUCET_REFILL_BLOCKED_NO_SPEND',
-            category: 'faucet',
-            severity: 'fail',
-            confidence: 'confirmed',
-            title: 'Refill claim blocked until wallet spends from prior grant',
-            summary: `Wallet holds ${formatFlop(wallet.free, 4)} FLOP at account nonce 0, and faucet enforces rolloverRequiresSpend=true. A qualifying finalized computeChannel spend is required before requesting a refill.`,
-            evidence: data.walletFaucetEligibility,
-            recommendations: [
-              'Complete a cooperatively settled computeChannel session before attempting a refill faucet claim.',
-            ],
           }));
         } else {
           findings.push(finding({
@@ -266,8 +285,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
             summary: `Wallet holds ${formatFlop(wallet.free, 4)} FLOP with nonce ${wallet.nonce}. Qualifying spend history and 24h rolling limits are enforced server-side on signed claim submission.`,
             evidence: data.walletFaucetEligibility,
             recommendations: [
-              'If a refill claim returns 503 faucet_busy, back off exponentially and use a new higher claim nonce.',
-              'If a claim returns grant_pending or retry_later, reconcile finalized transfers on-chain first and reuse the SAME nonce if resubmitting.',
+              'Classify a redacted refusal using flop-doctor diagnose and reconcile ambiguous grants against finalized transfers.',
             ],
           }));
         }

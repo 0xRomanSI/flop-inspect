@@ -9,6 +9,7 @@ export async function checkChannel({
   profile,
   channelId,
   address = null,
+  atBlock = null,
 }) {
   const findings = [];
   const errors = [];
@@ -34,9 +35,15 @@ export async function checkChannel({
     return { findings, data, errors };
   }
 
-  const ch = await provider.getChannelState(channelId);
+  let ch;
+  try {
+    ch = await provider.getChannelState(channelId);
+  } catch {
+    errors.push({ source: 'rpc', fatal: true, message: 'Finalized ComputeChannel storage could not be read.' });
+    return { findings, data, errors };
+  }
   let explorerHint = null;
-  if (profile.explorer) {
+  if (profile.explorer && atBlock === null && ch.state === 'Absent') {
     try {
       const base = profile.explorer.replace(/\/$/, '');
       const res = await provider.fetchJson(`${base}/api/compute-channels/${encodeURIComponent(channelId)}`);
@@ -45,13 +52,16 @@ export async function checkChannel({
         explorerHint = {
           status: sanitizeText(raw.status, 40) || null,
           openedBlock: Number.isSafeInteger(Number(raw.openedBlock)) ? Number(raw.openedBlock) : null,
-          statusBlockNumber: Number.isSafeInteger(Number(raw.statusBlockNumber)) ? Number(raw.statusBlockNumber) : null,
+          statusBlockNumber: raw.statusBlockNumber != null && Number.isSafeInteger(Number(raw.statusBlockNumber))
+            && Number(raw.statusBlockNumber) >= 0 ? Number(raw.statusBlockNumber) : null,
           agent: sanitizeText(raw.agent, 64) || null,
           miner: sanitizeText(raw.miner, 64) || null,
         };
+      } else if (res.status !== 404) {
+        errors.push({ source: 'explorer', fatal: false, message: `Channel hint unavailable (HTTP ${res.status}).` });
       }
-    } catch (error) {
-      errors.push({ source: 'explorer', fatal: false, message: sanitizeText(error?.message, 140) });
+    } catch {
+      errors.push({ source: 'explorer', fatal: false, message: 'Channel hint endpoint unavailable.' });
     }
   }
 
@@ -60,8 +70,8 @@ export async function checkChannel({
     finalizedBlock: snapshot.finalizedNumber.toString(),
     voucherCutoffBlock: snapshot.voucherCutoffBlock !== null ? snapshot.voucherCutoffBlock.toString() : null,
     onChainState: ch.state,
-    agent: ch.agent ?? explorerHint?.agent ?? null,
-    miner: ch.miner ?? explorerHint?.miner ?? null,
+    agent: ch.agent ?? null,
+    miner: ch.miner ?? null,
     escrowFlop: ch.escrow !== undefined ? formatFlop(ch.escrow, 6) : null,
     openedAt: ch.openedAt !== undefined ? ch.openedAt.toString() : null,
     maxDuration: ch.maxDuration !== undefined ? ch.maxDuration.toString() : null,
@@ -75,6 +85,7 @@ export async function checkChannel({
     data.channel.deadlineBlock = deadline.toString();
     if (snapshot.finalizedNumber > deadline) {
       const past = snapshot.finalizedNumber - deadline;
+      await addQuote('timeout');
       findings.push(finding({
         code: 'CHANNEL_STUCK_TIMEOUT_ELIGIBLE',
         category: 'channel',
@@ -84,22 +95,22 @@ export async function checkChannel({
         summary: `Channel holds ${formatFlop(ch.escrow, 4)} FLOP escrow and passed its deadline block ${deadline} (${past} blocks ago).`,
         evidence: data.channel,
         recommendations: [
-          `Submit computeChannel.timeout(${channelId}) from the channel agent/miner to recover ${formatFlop(ch.escrow, 4)} FLOP escrow.`,
-          'Note: a timed-out refund returns escrow (minus transaction fees) and mints 0 vouchers.',
+          'Verify the fee allowance and review the official operator recovery procedure for computeChannel.timeout.',
+          'A timeout refund returns escrow. The recovery transaction has a separate fee.',
         ],
       }));
     } else {
-      const remaining = deadline - snapshot.finalizedNumber;
+      const remaining = deadline + 1n - snapshot.finalizedNumber;
       findings.push(finding({
         code: 'CHANNEL_OPEN_ACTIVE',
         category: 'channel',
         severity: 'info',
         confidence: 'confirmed',
         title: 'Channel is currently Open within maxDuration',
-        summary: `Channel locks ${formatFlop(ch.escrow, 4)} FLOP until deadline block ${deadline} (${remaining} blocks remaining).`,
+        summary: `Channel locks ${formatFlop(ch.escrow, 4)} FLOP through deadline block ${deadline}.`,
         evidence: data.channel,
         recommendations: [
-          `If the miner failed to deliver a turn, wait ${remaining} blocks until block ${deadline} before calling computeChannel.timeout.`,
+          `If the miner failed to deliver a turn, recheck at finalized block ${deadline + 1n} or later (${remaining} blocks from this snapshot).`,
         ],
       }));
     }
@@ -108,6 +119,7 @@ export async function checkChannel({
 
   if (ch.state === 'Settling') {
     if (ch.challengeEnd !== null && snapshot.finalizedNumber > ch.challengeEnd) {
+      await addQuote('finalize');
       findings.push(finding({
         code: 'CHANNEL_SETTLING_FINALIZE_ELIGIBLE',
         category: 'channel',
@@ -116,10 +128,10 @@ export async function checkChannel({
         title: 'Unilateral settlement challenge window ended; ready to finalize',
         summary: `Channel passed challengeEnd block ${ch.challengeEnd} and can now be finalized on-chain.`,
         evidence: data.channel,
-        recommendations: [`Call computeChannel.finalize(${channelId}) to complete settlement.`],
+        recommendations: ['Verify the current fee and review the official computeChannel.finalize recovery procedure.'],
       }));
     } else {
-      const remaining = ch.challengeEnd !== null ? ch.challengeEnd - snapshot.finalizedNumber : null;
+      const remaining = ch.challengeEnd !== null ? ch.challengeEnd + 1n - snapshot.finalizedNumber : null;
       findings.push(finding({
         code: 'CHANNEL_SETTLING_CHALLENGE',
         category: 'channel',
@@ -128,21 +140,24 @@ export async function checkChannel({
         title: 'Channel is in unilateral settlement challenge period',
         summary: `Channel is Settling until block ${ch.challengeEnd}${remaining !== null ? ` (${remaining} blocks remaining)` : ''}.`,
         evidence: data.channel,
-        recommendations: ['Wait for challengeEnd before calling computeChannel.finalize.'],
+        recommendations: ['Recheck finalized state after the challenge window.'],
       }));
     }
     return { findings, data, errors };
   }
 
-  // State is Absent on chain: inspect finalized block evidence if explorer gave a candidate terminal block
+  // A user-supplied block takes precedence over an explorer hint.
   let proof = null;
-  if (explorerHint?.statusBlockNumber && BigInt(explorerHint.statusBlockNumber) <= snapshot.finalizedNumber) {
+  const height = atBlock ?? (explorerHint?.statusBlockNumber == null ? null : BigInt(explorerHint.statusBlockNumber));
+  if (height !== null && height > snapshot.finalizedNumber) {
+    errors.push({ source: 'blockEvidence', fatal: atBlock !== null, message: 'The requested block is beyond the finalized head.' });
+  } else if (height !== null) {
     try {
-      const rows = await provider.getBlockEvidence(BigInt(explorerHint.statusBlockNumber));
-      const voucherAsset = profile.voucherAssets?.agent ?? null;
-      proof = extractTerminalProof(rows, channelId, address ?? explorerHint.agent, voucherAsset);
-    } catch (error) {
-      errors.push({ source: 'blockEvidence', fatal: false, message: sanitizeText(error?.message, 160) });
+      const rows = await provider.getBlockEvidence(height);
+      proof = extractTerminalProof(rows, channelId, address, profile.voucherAssets?.agent ?? null);
+    } catch {
+      errors.push({ source: 'blockEvidence', fatal: atBlock !== null,
+        message: 'Finalized block evidence unavailable. The RPC may require archived state.' });
     }
   }
 
@@ -153,7 +168,12 @@ export async function checkChannel({
       txHash: proof.tx,
       paid: proof.paid,
       refundedFlop: formatFlop(proof.refunded, 6),
-      agentVoucherMintFlop: formatFlop(proof.mint, 6),
+      agentVoucherMintFlop: proof.mint === null ? null : formatFlop(proof.mint, 18),
+      agentVoucherRecipient: proof.voucherRecipient,
+      minerPaidFlop: proof.minerPaid === null ? null : formatFlop(proof.minerPaid, 18),
+      burnedFlop: proof.burned === null ? null : formatFlop(proof.burned, 18),
+      aggregateGn: proof.aggregateGn?.toString() ?? null,
+      cooperative: proof.cooperative,
     };
     if (proof.paid) {
       findings.push(finding({
@@ -185,14 +205,14 @@ export async function checkChannel({
           summary: `Channel settled at block ${proof.block}, before voucher campaign cutoff block ${snapshot.voucherCutoffBlock}.`,
           evidence: { settledBlock: proof.block.toString(), cutoffBlock: snapshot.voucherCutoffBlock.toString() },
         }));
-      } else {
+      } else if (profile.voucherAssets?.agent) {
         findings.push(finding({
           code: 'VOUCHER_MINT_NOT_OBSERVED_IN_TX',
           category: 'channel',
           severity: 'warn',
           confidence: 'likely',
           title: 'No matching assets.Issued voucher event observed in settlement extrinsic',
-          summary: `Settlement succeeded at block ${proof.block}, but 0 matching agent voucher mint events were found in that extrinsic.`,
+          summary: `Settlement succeeded at block ${proof.block}, and attribution for an agent voucher issuance could not be established.`,
           evidence: data.terminalProof,
           recommendations: ['Inspect the wallet with `flop-doctor wallet <address>` to verify retainedMint.pending and asset balance.'],
         }));
@@ -204,7 +224,7 @@ export async function checkChannel({
         severity: 'warn',
         confidence: 'confirmed',
         title: 'Channel closed via timeout refund (0 vouchers)',
-        summary: `Finalized TimedOutRefunded confirmed at block ${proof.block}, refunding ${formatFlop(proof.refunded, 4)} FLOP. Timed-out channels do not mint vouchers.`,
+        summary: `Finalized TimedOutRefunded confirmed at block ${proof.block}, refunding ${formatFlop(proof.refunded, 4)} FLOP. This event proves a refund of escrow. Recovery fees are separate.`,
         evidence: data.terminalProof,
       }));
     }
@@ -218,9 +238,19 @@ export async function checkChannel({
       summary: 'Active storage has no entry for this channel ID (either already settled/refunded or never opened), and no finalized terminal block event could be retrieved.',
       evidence: data.channel,
       recommendations: [
-        'Check your local transaction hash / explorer statusBlockNumber to verify whether the channel settled, refunded, or never opened.',
+        'Pass the known finalized event block via --at-block <height> and use an archive RPC if the block state is pruned.',
       ],
     }));
+  }
+
+  async function addQuote(kind) {
+    try {
+      const raw = await provider.getFeeQuote(kind, channelId);
+      data.channel.recoveryFeeQuote = raw === null ? null : { call: `computeChannel.${kind}`,
+        raw: raw.toString(), flop: formatFlop(raw, 18), illustrative: true };
+    } catch {
+      errors.push({ source: 'feeQuote', fatal: false, message: 'Recovery call fee quote unavailable.' });
+    }
   }
 
   return { findings, data, errors };

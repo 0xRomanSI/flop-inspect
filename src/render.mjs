@@ -47,14 +47,15 @@ export function renderHumanReport(report, { color = true } = {}) {
   if (d.feeMultiplier) {
     summaryBits.push(`Fees: ${d.feeMultiplier.median}x (${d.feeMultiplier.min}x-${d.feeMultiplier.max}x)`);
   }
+  if (d.feeQuote) summaryBits.push(`Illustrative ${d.feeQuote.call} fee: ${d.feeQuote.flop} FLOP`);
   if (d.faucet) {
     summaryBits.push(`Faucet: status=${d.faucet.status}, agentReady=${d.faucet.agentLaneReady}`);
   }
   if (d.wallet) {
-    summaryBits.push(`Wallet: ${d.wallet.spendableFlop} FLOP, nonce ${d.wallet.nonce}, vouchers ${d.wallet.agentVoucherFlop}`);
+    summaryBits.push(`Wallet: ${d.wallet.spendableFlop} FLOP, nonce ${d.wallet.nonce}, vouchers ${d.wallet.agentVoucherFlop ?? 'unavailable'}`);
   }
   if (d.offersSummary) {
-    summaryBits.push(`Offers: ${d.offersSummary.totalOffers} active (${d.offersSummary.feeMultiplier}x fees)`);
+    summaryBits.push(`Offers: ${d.offersSummary.totalOffers} active examined`);
   }
   if (d.channel) {
     summaryBits.push(`Channel: ${d.channel.onChainState}${d.channel.escrowFlop ? ` (${d.channel.escrowFlop} FLOP)` : ''}`);

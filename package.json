@@ -1,6 +1,6 @@
 {
   "name": "flop-doctor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Keyless, read-only operational diagnostics CLI for the FLOP Network ecosystem (humans and AI agents)",
   "license": "MIT",
@@ -11,10 +11,16 @@
     "flop-doctor": "./bin/flop-doctor.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test",
+    "test:live": "node scripts/live-compat.mjs",
+    "test:package": "node scripts/package-smoke.mjs"
   },
   "dependencies": {
-    "@polkadot/api": "17.0.1"
+    "@flop-labs/sdk": "0.15.0",
+    "@polkadot/api": "17.0.1",
+    "ws": "8.23.1",
+    "@polkadot/util": "14.0.3",
+    "@polkadot/util-crypto": "14.0.3"
   },
   "files": [
     "bin",
@@ -22,6 +28,10 @@
     "README.md",
     "SKILL.md",
     "llms.txt",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "docs",
+    "npm-shrinkwrap.json"
   ]
 }

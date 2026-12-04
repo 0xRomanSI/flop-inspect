@@ -50,3 +50,16 @@ test('classifies nested AggregateError causes, bad signature, runtime drift, and
   assert.equal(diagnoseErrorInput('something completely unrelated xyz123').findings[0].code, 'UNCLASSIFIED_ERROR');
   assert.equal(diagnoseErrorInput('something completely unrelated xyz123').findings[0].confidence, 'unknown');
 });
+
+test('faucet refusal reason and unknown outcomes are distinct and logs are never reproduced', () => {
+  const map = { daily_cap: 'FAUCET_RATE_LIMIT', agent_spend_missing: 'FAUCET_REFILL_SPEND_MISSING',
+    retry_later: 'RETRY_LATER_UNCLASSIFIED' };
+  for (const [reason, code] of Object.entries(map)) {
+    const report = diagnoseErrorInput(JSON.stringify({ cause: { status: 429, reason, message: 'SENSITIVE_MARKER' } }));
+    assert.deepEqual(report.data.matchedCodes, [code]);
+    assert.doesNotMatch(JSON.stringify(report), /SENSITIVE_MARKER/);
+  }
+  const fee = diagnoseErrorInput('HTTP 503 {"minimumFlop":"8","escrowFlop":"3","fee_multiplier":2.5}');
+  assert.equal(fee.findings[0].evidence.declaredMinFlop, '8');
+  assert.equal(fee.findings[0].code, 'MINER_503_FEE_CONGESTION');
+});

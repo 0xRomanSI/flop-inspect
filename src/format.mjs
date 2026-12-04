@@ -6,8 +6,8 @@ export const PLANCK = 10n ** 18n;
 export function toPlanck(decimal) {
   const text = String(decimal).trim();
   const match = /^(\d+)(?:\.(\d{1,18}))?$/.exec(text);
-  if (!match) {
-    throw new Error(`Invalid FLOP decimal amount: ${JSON.stringify(text)}`);
+  if (!match || match[1].length > 21) {
+    throw new Error('Invalid FLOP decimal amount');
   }
   return BigInt(match[1]) * PLANCK + BigInt((match[2] ?? '').padEnd(18, '0'));
 }
@@ -32,7 +32,7 @@ export function sanitizeText(value, maxLen = 240) {
   if (value === null || value === undefined) return '';
   const text = String(value)
     .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ' ')
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (text.length <= maxLen) return text;
@@ -44,7 +44,7 @@ export function canonicalize(value) {
   if (typeof value === 'bigint') return value.toString();
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(canonicalize);
-  const out = {};
+  const out = Object.create(null);
   for (const key of Object.keys(value).sort()) {
     const item = value[key];
     if (item !== undefined) {

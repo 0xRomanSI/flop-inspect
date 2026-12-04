@@ -1,7 +1,7 @@
 // Network health, finality lag, fee congestion, voucher cutoff, and gateway diagnostics.
 
 import { finding } from '../model.mjs';
-import { formatMultiplier, PLANCK, sanitizeText } from '../format.mjs';
+import { formatFlop, formatMultiplier, PLANCK, sanitizeText } from '../format.mjs';
 
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
@@ -15,9 +15,11 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
   try {
     snapshot = await provider.getSnapshot();
   } catch (error) {
-    errors.push({ source: 'rpc', fatal: true, message: sanitizeText(error?.message, 200) });
+    const origin = error?.code === 'UNSAFE_URL' ? 'configuration' : 'upstream';
+    errors.push({ source: 'rpc', origin, fatal: true, message: sanitizeText(error?.message, 200) });
     findings.push(finding({
       code: 'RPC_UNAVAILABLE',
+      origin,
       category: 'network',
       severity: 'fail',
       confidence: 'confirmed',
@@ -63,7 +65,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
     specVersion: snapshot.specVersion,
     transactionVersion: snapshot.transactionVersion,
     voucherCutoffBlock: snapshot.voucherCutoffBlock !== null ? snapshot.voucherCutoffBlock.toString() : null,
-    basePerTurn: snapshot.basePerTurn.toString(),
+    basePerTurn: snapshot.basePerTurn?.toString() ?? null,
   };
 
   findings.push(finding({
@@ -136,6 +138,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
       const maxStr = formatMultiplier(fee.max, 2);
       data.feeMultiplier = {
         sampleCount: fee.samples.length,
+        requestedSamples: fee.requestedSamples ?? fee.samples.length,
         min: minStr,
         median: medianStr,
         max: maxStr,
@@ -148,11 +151,11 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
           severity: 'fail',
           confidence: 'confirmed',
           title: 'High chain fee congestion',
-          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x over ${fee.samples.length} finalized samples). Miners frequently reject /session/open with 503/402 unless escrow covers ~minEscrow * multiplier.`,
+          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x over ${fee.samples.length} finalized samples). Variable transaction fees are elevated. Miner escrow requirements are published separately.`,
           evidence: data.feeMultiplier,
           recommendations: [
-            'Wait for median fee multiplier to cool down (< 1.5x) or raise your per-session escrow cap to cover fee-scaled miner minimums.',
-            'Run `flop-doctor offers --budget <flop>` to check which offers remain affordable at the current multiplier.',
+            'Check current call-specific fees and your fee allowance before opening or recovering a channel.',
+            'Run `flop-doctor offers --budget <flop>` to compare published escrow requirements with your budget.',
           ],
         }));
       } else if (fee.median > FEE_ELEVATED) {
@@ -162,10 +165,10 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
           severity: 'warn',
           confidence: 'confirmed',
           title: 'Chain fees are moderately elevated',
-          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x). Some miners scale required escrow proportionally.`,
+          summary: `Median nextFeeMultiplier is ${medianStr}x normal (range ${minStr}x-${maxStr}x).`,
           evidence: data.feeMultiplier,
           recommendations: [
-            'Size channel escrow to at least minEscrow * current fee multiplier to reduce /session/open refusals.',
+            'Keep a separate fee allowance and check the current signed offer minimum.',
           ],
         }));
       } else {
@@ -184,6 +187,17 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
     errors.push({ source: 'feeMultiplier', fatal: false, message: sanitizeText(error?.message, 160) });
   }
 
+  try {
+    const fee = await provider.getFeeQuote('transfer');
+    data.feeQuote = fee === null ? null : { call: 'balances.transferKeepAlive', raw: fee.toString(),
+      flop: formatFlop(fee, 18), block: snapshot.finalizedNumber.toString(), illustrative: true };
+    if (fee === null && provider.sourceMode === 'live') {
+      errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime cannot quote this sample call.' });
+    }
+  } catch {
+    errors.push({ source: 'feeQuote', fatal: false, message: 'The finalized runtime fee quote was unavailable.' });
+  }
+
   // Voucher campaign status
   if (snapshot.voucherCutoffBlock !== null) {
     const active = snapshot.finalizedNumber >= snapshot.voucherCutoffBlock;
@@ -198,7 +212,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
       confidence: 'confirmed',
       title: active ? 'On-chain voucher campaign is active' : 'On-chain voucher campaign not yet active',
       summary: active
-        ? `Finalized block ${snapshot.finalizedNumber} is past RetainedMint.Cutoff (${snapshot.voucherCutoffBlock}). Cooperatively settled compute spend earns vouchers.`
+        ? `Finalized block ${snapshot.finalizedNumber} is past RetainedMint.Cutoff (${snapshot.voucherCutoffBlock}). Eligible settlements can earn Testnet vouchers.`
         : `Finalized block ${snapshot.finalizedNumber} has not reached RetainedMint.Cutoff (${snapshot.voucherCutoffBlock}).`,
       evidence: data.voucherCampaign,
     }));
@@ -210,9 +224,10 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
       const res = await provider.fetchJson(`${profile.gateway}/health`);
       const body = res.data && typeof res.data === 'object' ? res.data : {};
       const observedGen = body.network?.observed_genesis_hash?.toLowerCase?.() ?? null;
-      const genesisOk = observedGen === null || !snapshot.genesisHash || observedGen === snapshot.genesisHash;
+      const genesisOk = observedGen === null ? null : observedGen === snapshot.genesisHash;
+      const healthy = res.ok && body.status === 'ok' && body.connected !== false && body.syncing !== true && genesisOk !== false;
       let models = [];
-      if (res.ok && genesisOk) {
+      if (healthy) {
         try {
           const cat = await provider.fetchJson(`${profile.gateway}/v1/models`);
           if (cat.ok && Array.isArray(cat.data?.data)) {
@@ -220,9 +235,11 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
               .map(m => sanitizeText(m?.id, 80))
               .filter(Boolean)
               .sort();
+          } else {
+            errors.push({ source: 'gateway', fatal: false, message: 'Public model catalog returned an invalid or unsuccessful response.' });
           }
         } catch {
-          // gateway models catalog failure is non-fatal
+          errors.push({ source: 'gateway', fatal: false, message: 'Public model catalog unavailable.' });
         }
       }
       data.gateway = {
@@ -232,7 +249,7 @@ export async function checkNetwork({ provider, profile, now = Date.now() }) {
         genesisMatches: genesisOk,
         publicModels: models,
       };
-      if (!res.ok || !genesisOk) {
+      if (!healthy) {
         findings.push(finding({
           code: 'GATEWAY_UNHEALTHY',
           category: 'network',

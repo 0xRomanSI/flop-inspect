@@ -83,7 +83,7 @@
         }
       }
     },
-    "https://flopmesh.com/api/session-offers": {
+    "https://mailbox.testnet.flop.network/api/session-offers": {
       "status": 200,
       "data": {
         "data": [
@@ -93,7 +93,7 @@
             "offer": {
               "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
               "modelHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "minEscrow": "3500000000000000000",
+              "minEscrow": "8500000000000000000",
               "expiry": "558600",
               "maxDuration": "1200",
               "nonce": "11"

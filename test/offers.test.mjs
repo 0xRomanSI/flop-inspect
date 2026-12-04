@@ -8,60 +8,34 @@ import { PLANCK, toPlanck } from '../src/format.mjs';
 
 const profile = getProfile('testnet');
 
-test('turnTariffBound and evaluateOffer catch near-zero signed minEscrow and fee scaling', () => {
-  const tariff = turnTariffBound({
-    basePerTurn: 1n,
-    pricePerGn: 20_000_000_000n,
-    promptBytes: 1024,
-    maxTokens: 640,
-    gnPerToken: 1000n,
+test('escrow uses the offer minimum and tariff without multiplying the signed floor by chain fees', () => {
+  const tariffEstimate = turnTariffBound({
+    basePerTurn: 1n, pricePerGn: 20_000_000_000n, promptBytes: 1024, maxTokens: 640,
   });
-  assert.ok(tariff > 20_000_000_001n);
-
-  const nearZero = evaluateOffer({
-    offer: { minEscrow: '20000000001' },
-    feeMultiplier: PLANCK,
-    budgetPlanck: toPlanck('1.0'),
-  });
-  assert.equal(nearZero.signedMinBelowTariff, true);
-  assert.equal(nearZero.recommendedEscrow, tariff);
-  assert.equal(nearZero.fitsBudget, true);
-
-  // 3.5 FLOP offer at 1.4x (4.9 FLOP fits 5.0 FLOP budget after 0.03 fee allowance = 4.97)
-  const scaled14 = evaluateOffer({
-    offer: { minEscrow: toPlanck('3.5') },
-    feeMultiplier: (PLANCK * 140n) / 100n,
-    budgetPlanck: toPlanck('5.0'),
-  });
-  assert.equal(scaled14.feeScaledMinEscrow, toPlanck('4.9'));
-  assert.equal(scaled14.fitsBudget, true);
-
-  // 3.5 FLOP offer at 4.86x exceeds 5.0 FLOP budget even though it fits at 1.0x
-  const scaled486 = evaluateOffer({
-    offer: { minEscrow: toPlanck('3.5') },
-    feeMultiplier: (PLANCK * 486n) / 100n,
-    budgetPlanck: toPlanck('5.0'),
-  });
-  assert.equal(scaled486.fitsAtNormalFees, true);
-  assert.equal(scaled486.fitsBudget, false);
+  const tiny = evaluateOffer({ minEscrow: 20_000_000_001n, tariffEstimate, budget: PLANCK });
+  assert.equal(tiny.signedMinBelowTariff, true);
+  assert.equal(tiny.escrow, tariffEstimate);
+  assert.equal(tiny.escrowFitsBudget, true);
+  const advertised = evaluateOffer({ minEscrow: toPlanck('3.5'), tariffEstimate, budget: toPlanck('5') });
+  assert.equal(advertised.escrow, toPlanck('3.5'));
+  assert.equal(advertised.escrowFitsBudget, true);
 });
 
-test('congested-testnet fixture detects OFFERS_BLOCKED_BY_FEE_CONGESTION', async () => {
+test('congested-testnet fixture detects OFFERS_EXCEED_BUDGET', async () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/congested-testnet.json', import.meta.url), 'utf8'));
   const provider = createFixtureProvider(fixture, { profile });
   const result = await checkOffers({
     provider,
     profile,
     budgetFlop: '5.0',
-    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
   });
-  assert.ok(result.findings.some(f => f.code === 'OFFERS_BLOCKED_BY_FEE_CONGESTION' && f.severity === 'fail'));
+  assert.ok(result.findings.some(f => f.code === 'OFFERS_EXCEED_BUDGET' && f.severity === 'fail'));
   assert.equal(JSON.stringify(result).includes('"_eval"'), false);
 });
 
 test('near-zero-offer fixture flags OFFER_SIGNED_MIN_BELOW_TARIFF and filters unsafe endpoints', async () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/near-zero-offer.json', import.meta.url), 'utf8'));
-  fixture.http['https://flopmesh.com/api/session-offers'].data.data.push({
+  fixture.http['https://mailbox.testnet.flop.network/api/session-offers'].data.data.push({
     endpoint: 'http://127.0.0.1:9000',
     model_slug: 'qwen/qwen3-8b',
     offer: {
@@ -78,9 +52,23 @@ test('near-zero-offer fixture flags OFFER_SIGNED_MIN_BELOW_TARIFF and filters un
     provider,
     profile,
     budgetFlop: '1.0',
-    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
   });
   assert.ok(result.findings.some(f => f.code === 'OFFER_ENDPOINT_UNSAFE' && f.severity === 'warn'));
   assert.ok(result.findings.some(f => f.code === 'OFFER_SIGNED_MIN_BELOW_TARIFF' && f.severity === 'warn'));
-  assert.ok(result.findings.some(f => f.code === 'OFFERS_VIABLE' && f.severity === 'ok'));
+  assert.ok(result.findings.some(f => f.code === 'OFFERS_ESCROW_WITHIN_BUDGET' && f.severity === 'info'));
+});
+
+test('official mailbox rows without an endpoint are retained and a failed feed is not an empty feed', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/near-zero-offer.json', import.meta.url), 'utf8'));
+  const feed = fixture.http['https://mailbox.testnet.flop.network/api/session-offers'];
+  delete feed.data.data[0].endpoint;
+  const provider = createFixtureProvider(fixture, { profile });
+  const result = await checkOffers({ provider, profile });
+  assert.equal(result.data.offers.length, 1);
+  assert.equal(result.data.offers[0].endpoint, null);
+  assert.equal(result.data.offers[0].signatureVerified, null);
+  feed.status = 503;
+  const failure = await checkOffers({ provider, profile });
+  assert.ok(failure.findings.some(f => f.code === 'OFFER_FEEDS_UNAVAILABLE'));
+  assert.ok(!failure.findings.some(f => f.code === 'NO_LIVE_OFFERS'));
 });

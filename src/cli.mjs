@@ -2,10 +2,11 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { getProfile, listNetworks } from './profiles.mjs';
-import { canonicalJson, sanitizeText, toPlanck } from './format.mjs';
+import { getProfile } from './profiles.mjs';
+import { canonicalJson, toPlanck } from './format.mjs';
 import { buildReport, exitCodeForReport, SCHEMA_DOC } from './model.mjs';
-import { UnsafeUrlError, validateExternalUrl } from './net.mjs';
+import { UnsafeUrlError, parseExternalUrl } from './net.mjs';
+import { readBoundedDescriptor, readBoundedFile } from './input.mjs';
 import {
   createFixtureProvider,
   createLiveProvider,
@@ -33,8 +34,8 @@ Commands:
   check       Run combined network, runtime, faucet, offers, and optional wallet/channel checks
   network     Check pinned genesis, finality lag, fee multiplier congestion, cutoff, and gateway
   faucet      Check faucet readiness (distinguishes sponsor exhaustion from agent lane)
-  offers      Discover active offers, compute tariff-safe & fee-scaled escrow, check budget fit
-  wallet      Inspect wallet balance, nonce, active/stuck channels, and voucher attribution
+  offers      Discover active offers, verify signed terms and estimate escrow
+  wallet      Inspect finalized balance, nonce, voucher holdings and available channel hints
   channel     Inspect ComputeChannel state, timeout/finalize eligibility, and settlement proof
   runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
   diagnose    Classify FLOP error messages, HTTP 402/503 payloads, or AggregateError JSON offline
@@ -53,18 +54,18 @@ Global options:
   -v, --version                Show version
 
 Command-specific options:
-  --address <ss58>             Wallet SS58 address (for check, faucet, channel)
+  --address <ss58>             Public wallet address (for check, faucet, wallet, channel)
   --budget <flop>              Session budget in FLOP (for check, offers)
-  --model <slug>               Filter offers by model slug substring (for check, offers)
+  --model <slug|hash>          Filter by gateway model slug substring or exact model hash
   --prompt-bytes <n>           Estimated prompt size in bytes (default: 1024)
   --max-tokens <n>             Estimated output tokens (default: 640)
-  --indexer <https-url>        Override/add offer indexer URL (repeatable)
+  --indexer <https-origin>     Select a public offer feed (up to 3)
   --probe-miners               Perform bounded read-only GET /health probes on top safe miner endpoints
   --channel <0x...>            Channel ID to include in 'check'
   --sdk-version <semver>       Evaluate a specific @flop-labs/sdk version in 'runtime'
   --check-dir <path>           Inspect package.json/node_modules/pyproject.toml in a directory
-  --error <text>               Error string or JSON to classify in 'diagnose'
-  --file <path>                Read error text or JSON from file in 'diagnose'
+  --at-block <height>          Verify a terminal channel event at this finalized height
+  --error <text>               Redacted error string or JSON to classify in 'diagnose'
   --stdin                      Read error text or JSON from stdin in 'diagnose'
 
 Exit codes:
@@ -76,7 +77,7 @@ Exit codes:
 const VALUE_FLAGS = new Set([
   'network', 'output', 'timeout', 'fixture', 'rpc',
   'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
-  'channel', 'sdk-version', 'check-dir', 'error', 'file',
+  'channel', 'sdk-version', 'check-dir', 'error', 'at-block',
 ]);
 
 export function parseArgs(argv) {
@@ -103,10 +104,10 @@ export function parseArgs(argv) {
       const eq = token.indexOf('=');
       const name = eq >= 0 ? token.slice(2, eq) : token.slice(2);
       if (!VALUE_FLAGS.has(name)) {
-        throw new ValidationError(`Unknown flag --${name}`);
+        throw new ValidationError('Unknown flag. Run --help for usage.');
       }
       const value = eq >= 0 ? token.slice(eq + 1) : argv[++i];
-      if (value === undefined) {
+      if (value === undefined || (eq < 0 && value.startsWith('--'))) {
         throw new ValidationError(`Flag --${name} requires a value`);
       }
       if (name === 'indexer') {
@@ -165,7 +166,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
 
   const outputMode = flags.output ?? 'human';
   if (!['human', 'json', 'agent'].includes(outputMode)) {
-    stderr.write(`Invalid --output mode ${JSON.stringify(outputMode)}; expected human, json, or agent\n`);
+    stderr.write('Invalid --output mode. Expected human, json, or agent.\n');
     return 2;
   }
 
@@ -180,7 +181,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
 
   const validCommands = new Set(['check', 'network', 'faucet', 'offers', 'wallet', 'channel', 'runtime', 'diagnose']);
   if (!validCommands.has(command)) {
-    stderr.write(`Unknown command ${JSON.stringify(command)}. Run --help for usage.\n`);
+    stderr.write('Unknown command. Run --help for usage.\n');
     return 2;
   }
 
@@ -188,33 +189,41 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
   try {
     profile = getProfile(flags.network ?? 'testnet');
   } catch (error) {
-    stderr.write(`${error.message}\n`);
+    stderr.write('Unsupported network. Expected testnet or devnet.\n');
     return 2;
   }
 
-  const timeoutMs = flags.timeout !== undefined ? parsePositiveInt(flags.timeout, 'timeout', 1000, 60000) : 20_000;
-  const promptBytes = flags['prompt-bytes'] !== undefined ? parsePositiveInt(flags['prompt-bytes'], 'prompt-bytes', 1, 1_000_000) : 1024;
-  const maxTokens = flags['max-tokens'] !== undefined ? parsePositiveInt(flags['max-tokens'], 'max-tokens', 1, 100_000) : 640;
-
-  // Validate inputs upfront (exit 2 on bad address/channel/budget/URL)
+  let timeoutMs, promptBytes, maxTokens, atBlock = null;
+  // Validate locally. Fixture and diagnose modes do not perform DNS lookups.
   let address = flags.address ?? null;
   let channelId = flags.channel ?? null;
-  if (command === 'wallet') {
-    address = positionals[0] ?? address;
-    if (!address) {
-      stderr.write('Usage: flop-doctor wallet <ss58-address>\n');
-      return 2;
-    }
-  }
-  if (command === 'channel') {
-    channelId = positionals[0] ?? channelId;
-    if (!channelId) {
-      stderr.write('Usage: flop-doctor channel <0x-channel-id>\n');
-      return 2;
-    }
-  }
-
   try {
+    timeoutMs = flags.timeout !== undefined ? parsePositiveInt(flags.timeout, 'timeout', 1000, 60000) : 20_000;
+    promptBytes = flags['prompt-bytes'] !== undefined ? parsePositiveInt(flags['prompt-bytes'], 'prompt-bytes', 1, 1_000_000) : 1024;
+    maxTokens = flags['max-tokens'] !== undefined ? parsePositiveInt(flags['max-tokens'], 'max-tokens', 1, 100_000) : 640;
+
+    if (command !== 'diagnose' && positionals.length > (['wallet', 'channel'].includes(command) ? 1 : 0)) {
+      throw new ValidationError('Unexpected positional argument');
+    }
+    if (command === 'wallet') {
+      address = positionals[0] ?? address;
+      if (!address) throw new ValidationError('Usage: flop-doctor wallet <ss58-address>');
+    }
+    if (command === 'channel') {
+      channelId = positionals[0] ?? channelId;
+      if (!channelId) throw new ValidationError('Usage: flop-doctor channel <0x-channel-id>');
+    }
+    if (flags['at-block'] !== undefined) {
+      if (!['channel', 'check'].includes(command) || !channelId || !/^\d{1,10}$/.test(flags['at-block'])) {
+        throw new ValidationError('--at-block requires a channel ID and an unsigned block height');
+      }
+      atBlock = BigInt(flags['at-block']);
+      if (atBlock > 4294967295n) throw new ValidationError('Block height exceeds u32');
+    }
+    if (flags['sdk-version'] && !/^v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]{1,24})?$/i.test(flags['sdk-version'])) {
+      throw new ValidationError('--sdk-version requires an exact version');
+    }
+    if (flags.indexers.length > 3) throw new ValidationError('Select at most three indexer origins');
     if (address) {
       const checked = await validateAddress(address, profile.ss58Format);
       address = checked.address;
@@ -226,32 +235,31 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       toPlanck(flags.budget);
     }
     if (flags.rpc) {
-      await validateExternalUrl(flags.rpc, { protocols: ['wss:'] });
+      const rpc = parseExternalUrl(flags.rpc, { protocols: ['wss:'] });
+      if (rpc.search) throw new ValidationError('--rpc requires a public URL without query parameters');
     }
     for (const idx of flags.indexers) {
-      await validateExternalUrl(idx, { protocols: ['https:'] });
+      const feed = parseExternalUrl(idx);
+      if (feed.pathname !== '/' || feed.search) throw new ValidationError('--indexer requires a public HTTPS origin');
     }
   } catch (error) {
     if (error instanceof ValidationError || error instanceof UnsafeUrlError || /Invalid FLOP decimal/.test(error?.message)) {
-      stderr.write(`${error.message}\n`);
+      stderr.write(`${/Invalid FLOP decimal/.test(error.message) ? 'Invalid FLOP decimal amount' : error.message}\n`);
       return 2;
     }
-    stderr.write(`${sanitizeText(error?.message, 200)}\n`);
+    stderr.write('Invalid diagnostic input.\n');
     return 2;
   }
 
   // Offline diagnose does not need RPC or fixture provider
   if (command === 'diagnose') {
     let rawInput = flags.error ?? (positionals.length ? positionals.join(' ') : '');
-    if (flags.file) {
-      try {
-        rawInput = readFileSync(resolve(flags.file), 'utf8').slice(0, 256 * 1024);
-      } catch (error) {
-        stderr.write(`Could not read --file: ${sanitizeText(error?.message, 160)}\n`);
-        return 2;
-      }
-    } else if (flags.stdin) {
-      rawInput = stdinText !== null ? stdinText : readFileSync(0, 'utf8').slice(0, 256 * 1024);
+    try {
+      if (flags.stdin) rawInput = stdinText ?? readBoundedDescriptor(0, 256 * 1024);
+      if (Buffer.byteLength(rawInput) > 256 * 1024) throw new Error();
+    } catch {
+      stderr.write('Provide at most 256 KiB of redacted error text.\n');
+      return 2;
     }
     const result = diagnoseErrorInput(rawInput);
     const report = buildReport({
@@ -270,15 +278,18 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
   let fixtureNow = Date.now();
   if (flags.fixture) {
     try {
-      const fixtureData = JSON.parse(readFileSync(resolve(flags.fixture), 'utf8'));
-      fixtureCheckedAt = fixtureData.checkedAt;
+      const fixtureData = JSON.parse(readBoundedFile(resolve(flags.fixture), 2 * 1024 * 1024));
+      if (!fixtureData || typeof fixtureData !== 'object' || Array.isArray(fixtureData)) throw new Error();
+      fixtureCheckedAt = fixtureData.checkedAt ?? '1970-01-01T00:00:00.000Z';
       if (fixtureCheckedAt) {
         const ms = Date.parse(fixtureCheckedAt);
-        if (Number.isFinite(ms)) fixtureNow = ms;
+        if (!Number.isFinite(ms)) throw new Error();
+        fixtureNow = ms;
+        fixtureCheckedAt = new Date(ms).toISOString();
       }
       provider = createFixtureProvider(fixtureData, { profile });
     } catch (error) {
-      stderr.write(`Invalid --fixture JSON: ${sanitizeText(error?.message, 160)}\n`);
+      stderr.write('Invalid or unreadable --fixture JSON.\n');
       return 2;
     }
   } else {
@@ -317,11 +328,14 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     } else if (command === 'wallet') {
       result = await checkWallet({ provider, profile, address });
     } else if (command === 'channel') {
-      result = await checkChannel({ provider, profile, channelId, address });
+      result = await checkChannel({ provider, profile, channelId, address, atBlock });
     } else if (command === 'check') {
-      const netRes = await checkNetwork({ provider, profile, now: fixtureNow });
+      const [netRes, faucetRes] = await Promise.all([
+        checkNetwork({ provider, profile, now: fixtureNow }),
+        checkFaucet({ provider, profile, address, now: fixtureNow }),
+      ]);
       if (netRes.errors.some(e => e.fatal) || netRes.snapshot?.genesisMismatch) {
-        result = netRes;
+        result = mergeCheckOutputs([netRes, faucetRes]);
       } else {
         const subTasks = [
           checkRuntime({
@@ -330,7 +344,6 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
             sdkVersion: flags['sdk-version'] ?? null,
             checkDir: flags['check-dir'] ?? null,
           }),
-          checkFaucet({ provider, profile, address, now: fixtureNow }),
           checkOffers({
             provider,
             profile,
@@ -343,9 +356,9 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
           }),
         ];
         if (address) subTasks.push(checkWallet({ provider, profile, address }));
-        if (channelId) subTasks.push(checkChannel({ provider, profile, channelId, address }));
+        if (channelId) subTasks.push(checkChannel({ provider, profile, channelId, address, atBlock }));
         const parts = await Promise.all(subTasks);
-        result = mergeCheckOutputs([netRes, ...parts]);
+        result = mergeCheckOutputs([netRes, faucetRes, ...parts]);
       }
     }
 
@@ -355,6 +368,13 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       sourceMode: provider.sourceMode,
       checkedAt: fixtureCheckedAt ?? new Date().toISOString(),
       ...result,
+    });
+  } catch {
+    report = buildReport({
+      command, network: profile.network, sourceMode: provider.sourceMode, checkedAt: fixtureCheckedAt,
+      errors: [{ source: flags.fixture ? 'fixture' : 'doctor', fatal: true,
+        origin: flags.fixture ? 'configuration' : 'local_implementation',
+        message: flags.fixture ? 'Fixture fields could not be interpreted.' : 'Doctor could not interpret a diagnostic result. Report the command and release version.' }],
     });
   } finally {
     await provider.close();

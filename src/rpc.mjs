@@ -1,0 +1,84 @@
+// One bounded WebSocket with a deliberately small, read-only RPC surface.
+import { HttpProvider } from '@polkadot/api';
+import WebSocket from 'ws';
+import { resolveExternalUrl, TransportReadError } from './net.mjs';
+
+const READ_METHODS = new Set([
+  'rpc_methods', 'system_chain', 'system_properties',
+  'chain_getBlockHash', 'chain_getFinalizedHead', 'chain_getHeader', 'chain_getBlock',
+  'state_getRuntimeVersion', 'state_getMetadata', 'state_getStorage',
+  'state_getStorageAt', 'state_queryStorageAt',
+]);
+const READ_CALLS = new Set([
+  'Metadata_metadata_versions', 'Metadata_metadata_at_version',
+  'TransactionPaymentCallApi_query_call_info',
+]);
+
+export function isReadOnlyRpc(method, params = []) {
+  return READ_METHODS.has(method) || (method === 'state_call' && READ_CALLS.has(params[0]));
+}
+
+export async function openRpc(rpcUrl, options) {
+  const { timeoutMs } = options;
+  const { url, lookup } = await resolveExternalUrl(rpcUrl, { ...options, protocols: ['wss:'] });
+  const socket = new WebSocket(url, {
+    lookup, handshakeTimeout: timeoutMs, maxPayload: 16 * 1024 * 1024,
+    perMessageDeflate: false, followRedirects: false, rejectUnauthorized: true,
+  });
+  const pending = new Map();
+  let id = 0;
+  const unavailable = () => new TransportReadError('Public RPC connection failed or closed', 'RPC_UNAVAILABLE');
+  socket.on('error', () => {});
+  socket.on('close', () => {
+    for (const job of pending.values()) job.finish(unavailable());
+  });
+  socket.on('message', bytes => {
+    let response;
+    try {
+      response = JSON.parse(bytes.toString());
+    } catch {
+      socket.terminate();
+      return;
+    }
+    const job = pending.get(response?.id);
+    if (!job) return;
+    if (response.jsonrpc !== '2.0' || !Object.hasOwn(response, 'result')) {
+      job.finish(new TransportReadError('RPC refused the read or returned invalid data', 'RPC_READ_REJECTED'));
+    } else {
+      job.finish(null, response.result);
+    }
+  });
+  await new Promise((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', () => reject(unavailable()));
+    socket.once('close', () => reject(unavailable()));
+  });
+
+  // Use the API's non-subscribing provider interface while carrying reads over WSS.
+  const provider = new HttpProvider('https://unused.invalid');
+  provider.on = () => () => {};
+  provider.disconnect = async () => socket.terminate();
+  provider.send = (method, params = []) => {
+    if (!isReadOnlyRpc(method, params)) {
+      return Promise.reject(new Error(`Doctor RPC method is outside its read allowlist: ${method}`));
+    }
+    if (socket.readyState !== WebSocket.OPEN) return Promise.reject(unavailable());
+    const requestId = ++id;
+    return new Promise((resolve, reject) => {
+      const finish = (error, result) => {
+        if (!pending.delete(requestId)) return;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const timer = setTimeout(() => {
+        finish(new TransportReadError('Public RPC read timed out', 'RPC_TIMEOUT'));
+      }, timeoutMs);
+      pending.set(requestId, { finish });
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }), error => {
+        if (error) finish(unavailable());
+      });
+    });
+  };
+  return provider;
+}

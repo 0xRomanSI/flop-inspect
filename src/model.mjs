@@ -7,6 +7,14 @@ export const CONFIDENCES = ['confirmed', 'likely', 'unknown'];
 
 const SEVERITY_RANK = { fail: 3, warn: 2, info: 1, ok: 0 };
 
+function defaultOrigin(code, severity) {
+  if (['ok', 'info'].includes(severity)) return null;
+  if (/^(GENESIS_MISMATCH|FAUCET_PIN_MISMATCH|OFFERS_EXCEED_BUDGET|EMPTY_ERROR_INPUT|MODEL_FILTER_NO_MATCH)/.test(code)) return 'configuration';
+  if (/^(RUNTIME_|SDK_|LOCAL_PACKAGE_)/.test(code)) return 'compatibility';
+  if (/^(RPC_|FAUCET_|GATEWAY_|FEE_|FINALITY_|HEAD_TIMESTAMP_|OFFER_FEEDS_|MINER_)/.test(code)) return 'upstream';
+  return 'unknown';
+}
+
 /** Create a normalized diagnostic finding. */
 export function finding({
   code,
@@ -17,6 +25,7 @@ export function finding({
   summary,
   evidence = {},
   recommendations = [],
+  origin = defaultOrigin(code, severity),
 }) {
   if (!SEVERITIES.includes(severity)) {
     throw new Error(`Invalid finding severity: ${severity}`);
@@ -28,6 +37,7 @@ export function finding({
     code,
     category,
     severity,
+    origin,
     confidence,
     title,
     summary,
@@ -87,7 +97,7 @@ export function buildReport({
     findings: sortedFindings,
     recommendations,
     data,
-    errors,
+    errors: errors.map(error => ({ origin: 'upstream', ...error })),
   };
 }
 
@@ -106,17 +116,18 @@ export const SCHEMA_DOC = {
     0: 'ok (or warn/info when --strict is not set)',
     1: 'blocked (at least one fail finding, or warn when --strict is set)',
     2: 'invalid CLI arguments, invalid address/channel ID, or unsafe URL input',
-    3: 'fatal upstream unavailability preventing required verification',
+    3: 'required read or diagnostic could not be completed',
   },
   verdicts: ['ok', 'warn', 'blocked', 'error'],
   severities: SEVERITIES,
   confidences: CONFIDENCES,
+  origins: ['configuration', 'compatibility', 'upstream', 'local_implementation', 'unknown', null],
   commands: ['check', 'network', 'faucet', 'offers', 'wallet', 'channel', 'runtime', 'diagnose', 'schema'],
   outputModes: ['human', 'json', 'agent'],
   guarantees: {
     readOnly: true,
     keyless: true,
     noTransactionSigning: true,
-    ssrfProtected: true,
+    publicAddressTransport: true,
   },
 };

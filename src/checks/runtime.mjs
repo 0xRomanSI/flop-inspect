@@ -1,9 +1,11 @@
 // Runtime and SDK/CLI version compatibility diagnostics (plus optional local package inspection).
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readBoundedFile } from '../input.mjs';
 import { join, resolve } from 'node:path';
 import { finding } from '../model.mjs';
 import { sanitizeText } from '../format.mjs';
+
+const SDK_VERSION = '0.15.0';
 
 function isSupportedByPackage(pkg, specVersion, txVersion) {
   if (pkg.transactionVersion !== undefined && pkg.transactionVersion !== txVersion) {
@@ -17,21 +19,16 @@ function isSupportedByPackage(pkg, specVersion, txVersion) {
     };
   }
   if (typeof pkg.maxQualifiedSpecVersion === 'number') {
-    const ok = specVersion <= pkg.maxQualifiedSpecVersion;
-    return {
-      supported: ok,
-      reason: ok
-        ? `specVersion ${specVersion} <= max qualified ${pkg.maxQualifiedSpecVersion}`
-        : `specVersion ${specVersion} > max qualified ${pkg.maxQualifiedSpecVersion}`,
-    };
+    return specVersion > pkg.maxQualifiedSpecVersion
+      ? { supported: false, reason: `specVersion exceeds known release upper limit ${pkg.maxQualifiedSpecVersion}` }
+      : { supported: null, reason: 'Exact runtime qualification list unavailable for this release' };
   }
   return { supported: null, reason: 'no compatibility metadata' };
 }
 
 function readJsonSafe(filePath) {
   try {
-    if (!existsSync(filePath)) return null;
-    return JSON.parse(readFileSync(filePath, 'utf8'));
+    return JSON.parse(readBoundedFile(filePath, 512 * 1024));
   } catch {
     return null;
   }
@@ -47,21 +44,21 @@ export function inspectProjectDirectory(dirPath) {
     const deps = { ...(rootPkg.dependencies ?? {}), ...(rootPkg.devDependencies ?? {}) };
     for (const name of ['@flop-labs/sdk', '@flop-labs/cli']) {
       if (deps[name]) {
-        detected.push({ source: 'package.json', name, declared: sanitizeText(deps[name], 40) });
+        detected.push({ source: 'package.json', name, declared: /^[v~^<>=|.0-9 x*-]{1,40}$/.test(deps[name]) ? deps[name] : '<non-registry declaration>' });
       }
     }
   }
   for (const name of ['@flop-labs/sdk', '@flop-labs/cli']) {
     const installed = readJsonSafe(join(root, 'node_modules', ...name.split('/'), 'package.json'));
-    if (installed?.version) {
+    if (installed?.version && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(installed.version)) {
       detected.push({ source: 'node_modules', name, installed: sanitizeText(installed.version, 40) });
     }
   }
 
   const pyprojectPath = join(root, 'pyproject.toml');
-  if (existsSync(pyprojectPath)) {
+  {
     try {
-      const raw = readFileSync(pyprojectPath, 'utf8').slice(0, 65_536);
+      const raw = readBoundedFile(pyprojectPath, 65_536);
       const match = /flop-sdk\s*([=<>!~]=?\s*[0-9.]+)/.exec(raw);
       if (match) {
         detected.push({ source: 'pyproject.toml', name: 'flop-sdk', declared: sanitizeText(match[1], 40) });
@@ -71,15 +68,6 @@ export function inspectProjectDirectory(dirPath) {
     }
   }
   return detected;
-}
-
-function compareSemver(a, b) {
-  const pa = String(a).replace(/^[^0-9]*/, '').split('.').map(n => parseInt(n, 10) || 0);
-  const pb = String(b).replace(/^[^0-9]*/, '').split('.').map(n => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
-  }
-  return 0;
 }
 
 export async function checkRuntime({ provider, profile, sdkVersion = null, checkDir = null }) {
@@ -109,7 +97,14 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
     return { findings, data, errors };
   }
 
-  const packages = profile.sdkCompatibility?.packages ?? [];
+  const { SUPPORTED_SPEC_VERSIONS } = await import('@flop-labs/sdk');
+  const qualified = { transactionVersion: 2, supportedSpecVersions: SUPPORTED_SPEC_VERSIONS };
+  const packages = [
+    { name: '@flop-labs/sdk', version: SDK_VERSION, ...qualified },
+    { name: '@flop-labs/cli', version: '0.11.0', ...qualified, notes: 'Published CLI targets SDK 0.15.0.' },
+    { name: 'flop-sdk', version: '0.6.0', ...qualified, notes: 'Exact allowlist checked in the published Python wheel.' },
+    ...(profile.sdkCompatibility?.packages ?? []),
+  ];
   const matrix = packages.map(pkg => ({
     name: pkg.name,
     version: pkg.version,
@@ -165,13 +160,21 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
 
   if (checkDir) {
     const detected = inspectProjectDirectory(checkDir);
-    data.localDirectory = { path: resolve(checkDir), detected };
+    data.localDirectory = { detected };
     for (const item of detected) {
-      const ver = item.installed ?? item.declared;
-      const clean = ver?.replace(/^[=<>!~^v]+/, '').trim();
-      const matched = packages.find(p => p.name === item.name && p.version === clean);
+      if (!item.installed && detected.some(other => other.name === item.name && other.installed)) continue;
+      const version = item.installed ?? item.declared?.replace(/^={1,2}\s*/, '');
+      const matched = packages.find(pkg => pkg.name === item.name && pkg.version === version);
       if (matched) {
         evaluated.push({ ...matched, source: `${item.source}:${item.name}` });
+      } else {
+        findings.push(finding({
+          code: 'LOCAL_PACKAGE_QUALIFICATION_UNKNOWN', category: 'runtime', severity: 'warn', confidence: 'unknown',
+          title: `Exact runtime qualification for ${item.name} is unavailable`,
+          summary: 'A package range or an unlisted release does not establish the runtime versions supported by the installed code.',
+          evidence: item,
+          recommendations: ['Check the installed release and its published exact runtime allowlist.'],
+        }));
       }
     }
     if (!detected.length) {
@@ -181,7 +184,7 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
         severity: 'info',
         confidence: 'confirmed',
         title: 'No FLOP SDK/CLI manifests found in directory',
-        summary: `Checked package.json, node_modules/@flop-labs/*, and pyproject.toml under ${resolve(checkDir)}.`,
+        summary: `Checked package.json, node_modules/@flop-labs/*, and pyproject.toml in the selected directory.`,
         evidence: data.localDirectory,
       }));
     }
@@ -199,7 +202,7 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
         summary: `Live chain runs ${snapshot.specName} specVersion ${snapshot.specVersion} (txVersion ${snapshot.transactionVersion}), but ${pkg.name}@${pkg.version} (${pkg.source}) fails qualification: ${check.reason}.`,
         evidence: { package: `${pkg.name}@${pkg.version}`, source: pkg.source, runtime: data.runtime },
         recommendations: [
-          `Upgrade ${pkg.name} to a release qualifying specVersion ${snapshot.specVersion} before submitting extrinsics.`,
+          `Use a release explicitly qualifying specVersion ${snapshot.specVersion}. SDK ${SDK_VERSION} qualifies 1014047.`,
           'Pause automated spending across runtime upgrades until the pinned SDK supports the new specVersion.',
         ],
       }));
@@ -213,18 +216,11 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
         summary: `Runtime ${snapshot.specName}/${snapshot.specVersion} (txVersion ${snapshot.transactionVersion}) is qualified for ${pkg.name}@${pkg.version} (${check.reason}).`,
         evidence: { package: `${pkg.name}@${pkg.version}`, source: pkg.source, runtime: data.runtime },
       }));
-    }
-
-    if (pkg.name === '@flop-labs/sdk' && compareSemver(pkg.version, '0.14.1') >= 0) {
+    } else {
       findings.push(finding({
-        code: 'SDK_0141_MAX_DURATION_ADVISORY',
-        category: 'runtime',
-        severity: 'info',
-        confidence: 'confirmed',
-        title: 'Set maxDurationSeconds explicitly on SDK >= 0.14.1',
-        summary: 'SDK >= 0.14.1 defaults maxDurationSeconds to 3600 blocks when omitted (~6h wait before timeout refund on a dead miner). Always pass an explicit maxDurationSeconds such as 1200.',
-        evidence: { package: `${pkg.name}@${pkg.version}` },
-        recommendations: ['Pass explicit maxDurationSeconds (or --max-duration 1200) on every channel open.'],
+        code: 'RUNTIME_QUALIFICATION_UNKNOWN', category: 'runtime', severity: 'warn', confidence: 'unknown',
+        title: `Exact runtime qualification for ${pkg.name}@${pkg.version} is unavailable`,
+        summary: check.reason,
       }));
     }
   }

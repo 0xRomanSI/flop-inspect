@@ -1,132 +1,79 @@
-# flop-doctor
+# FLOP Doctor
 
-**Keyless, read-only operational diagnostics for the FLOP Network ecosystem — built for humans and autonomous AI agents.**
+FLOP Doctor is an independent, read-only CLI for diagnosing FLOP Testnet and Devnet. It inspects public state and explains which evidence points to configuration, runtime compatibility, upstream failures or an unresolved cause. It works without a wallet, signer, gateway key or account.
 
-`flop-doctor` complements `@flop-labs/cli` (`flop agent doctor`, `flop miner doctor`) by diagnosing the operational failures agents and operators actually hit on FLOP Testnet before and after spending tokens:
+## Install
 
-- **Chain Fee Congestion & Miner Escrow Refusals**: Measures median `transactionPayment.nextFeeMultiplier` over finalized blocks and computes `max(signedMinEscrow, turnTariffBound, feeScaledMinEscrow)`, explaining why a `3.0 FLOP` signed offer gets rejected with HTTP `503`/`402` when chain fees spike to `3x–5x`.
-- **Near-Zero `minEscrow` Trap Detection**: Flags offers whose signed `minEscrow` is below the single-turn force-settle tariff (`basePerTurn + pricePerGn * gN`), preventing `"turn tariff exceeds escrow"` failures.
-- **Faucet Sponsor-vs-Agent Nuance**: Distinguishes `dependencies.funding.sponsor.* = daily_limit_reached` (which flips `/health` `ready=false`) from an actual agent-lane outage, and checks `rolloverRequiresSpend` when a wallet is supplied.
-- **Stuck / Failed Channel Forensics & Voucher Attribution**: Inspects finalized `computeChannel` storage (`Open`, `Settling`, `Absent`), computes exact timeout/finalize eligibility blocks, verifies `TimedOutRefunded` vs `Settled` + `assets.Issued` voucher mints, and explains `0` voucher balances (no spend, pre-cutoff `RetainedMint.Cutoff`, or refunded channels).
-- **Runtime / SDK Compatibility**: Compares live finalized `specName`, `specVersion`, and `transactionVersion` against pinned `@flop-labs/sdk`, `@flop-labs/cli`, and `flop-sdk` compatibility tables, plus safe local directory manifest inspection (`--check-dir`).
-- **Offline Error & Log Classifier (`diagnose`)**: Classifies HTTP `402` (`min_flop_per_turn` / `minEscrowFlop`), `503 faucet_busy`, `grant_pending` / `retry_later`, `bad signature` mortal-era lag, `turn N timed out`, `RUNTIME_INCOMPATIBLE`, and nested `AggregateError` JSON payloads offline.
+Use Node.js 22 or later and npm. From a checked-out release:
 
----
-
-## Security & Safety Guarantees
-
-1. **Strictly Keyless & Read-Only**: Never reads private keys, PEM files, Keychain entries, `.env`, or keystores. Contains zero signing or extrinsic submission paths.
-2. **Untrusted-Data & SSRF Defense**: All indexer rows, miner endpoints, explorer hints, and error strings are treated as untrusted data. Outbound HTTP/WSS requests enforce `https:`/`wss:`, `redirect: 'error'`, bounded response sizes, private/loopback/link-local/DNS-rebinding IP blocking, and ANSI/control-character sanitization.
-3. **Deterministic Agent Contract**: `--output agent` emits single-line canonical JSON (sorted keys, stringified `BigInt`s, zero banners on stdout/stderr) with explicit confidence labels (`confirmed`, `likely`, `unknown`) and stable POSIX exit codes.
-
----
-
-## Requirements & Installation
-
-- **Node.js >= 22**
-
-```bash
-git clone <your-repo-url> flop-doctor
-cd flop-doctor
-npm install --ignore-scripts
+```sh
+npm ci --ignore-scripts
+node bin/flop-doctor.mjs check
 ```
 
-Or run directly:
+To install the CLI from a release tarball:
 
-```bash
-node ./bin/flop-doctor.mjs --help
+```sh
+npm install -g --ignore-scripts ./flop-doctor-0.2.0.tgz
+flop-doctor --version
 ```
 
----
+To make that tarball from a source checkout, run `npm pack --ignore-scripts`. The included npm shrinkwrap pins transitive dependencies.
 
-## Quick Start
+## Use
 
-### Combined Pre-Flight Check
+Testnet is the default. Pass `--network devnet` for Devnet. Mainnet is unsupported. Both verified networks use test FLOP.
 
-```bash
-# Human-readable summary against live FLOP Testnet
-node ./bin/flop-doctor.mjs check --budget 5
+| Command | Evidence |
+| --- | --- |
+| `check` | Network, runtime, public gateway, faucet and available offer sources. Add `--address` or `--channel` for account or channel reads. |
+| `network` | Pinned genesis, finalized head age and lag, recent fee multiplier samples, a runtime fee estimate and public gateway status. |
+| `runtime --check-dir PROJECT` | Finalized runtime, transaction version and recognized local SDK or CLI manifests. Use `--sdk-version 0.14.1` to diagnose a specific TypeScript release. |
+| `faucet --address ADDRESS` | Faucet identity, signer pin, health dependencies, fresh limits, queue depth when exposed, and optional finalized account context. Only the service can establish grant eligibility. |
+| `offers --budget 5 --model qwen3-8b` | Bounded mailbox sample, signature and finalized offer evidence, published escrow minimum and an estimated one-turn tariff. Use `--model HASH` to filter directly by registry identity. |
+| `wallet ADDRESS` | Finalized free, reserved and frozen balances, estimated spendable balance, nonce, Testnet voucher holdings and sampled explorer channel hints verified against storage. |
+| `channel CHANNEL_ID --at-block HEIGHT` | Finalized storage, escrow and open or challenge deadline. When due, includes an illustrative recovery fee. For closed channels, verify settlement, refund or matching issuance in the specified finalized block. |
+| `diagnose --stdin` | Offline classification of redacted FLOP errors, including nested causes. |
+| `schema --output json` | Report contract, finding origins and exit codes. |
 
-# Include wallet state & channel scan
-node ./bin/flop-doctor.mjs check --address <SS58_ADDRESS> --budget 5
-
-# Machine-readable single-line JSON for AI agents
-node ./bin/flop-doctor.mjs check --budget 5 --output agent
+```sh
+flop-doctor check --output agent
+flop-doctor runtime --network testnet --sdk-version 0.14.1
+flop-doctor offers --budget 5 --prompt-bytes 2048 --max-tokens 512 --json
+flop-doctor diagnose --error '{"reason":"faucet_busy","retryAfterSeconds":30}'
 ```
 
-### Targeted Subcommands
+`--timeout` bounds individual remote reads in milliseconds. Supply a trusted public WSS endpoint with `--rpc` if you need historical state from an archive node. `--indexer` selects a public HTTPS origin for offer discovery. `--probe-miners` optionally requests up to three advertised HTTPS `/health` endpoints and measures reachability only. See [security and report handling](SECURITY.md).
 
-```bash
-# Network finality lag, fee multiplier congestion, cutoff, and gateway
-node ./bin/flop-doctor.mjs network
+## Interpret the evidence
 
-# Faucet readiness (agent lane vs sponsor lane) + optional wallet eligibility
-node ./bin/flop-doctor.mjs faucet --address <SS58_ADDRESS>
+- **Runtime.** `RUNTIME_UNSUPPORTED_BY_SDK` means the finalized spec or transaction version failed the known release qualification. Install a release that explicitly qualifies that spec. A missing release entry yields an unknown result.
+- **Fees and escrow.** The fee multiplier describes variable transaction fee pressure. The fee quote is an illustrative `TransactionPaymentCallApi` estimate at the finalized block with an explicit signed-length allowance. Offer comparison uses the stated minimum and a one-turn estimate based on market price, prompt bytes, output tokens and a workload proxy of 1,000 Gₙ per token. Actual execution depends on metered work, the channel price pin and inclusion-time fees. Keep open and recovery fees separate from escrow.
+- **Miners.** A valid signature binds the signed terms to the network and miner. Nonce, fee profile, model status and calibration are observed at finality. Offer pages are sampled, and advertised venue data carries no endpoint authorization. Consult the official SDK guide for signed endpoint ads, miner readiness evidence and routing.
+- **Faucet.** An open agent lane with fresh limits can still return `faucet_busy` when the queue is full. Sponsor quota, signing holds, caps and refill spend are distinct conditions. For pending or ambiguous claims, reconcile finalized transfers before repeating any request. For a known refusal, follow its official reason and retry interval.
+- **Channels and vouchers.** An absent channel may already have closed or may never have opened. Provide the known finalized event block using `--at-block` when the explorer is unavailable. A terminal event establishes settlement or refund. A separate matching `Assets.Issued` event establishes a voucher mint; use `--address` to filter the recipient. Wallet holdings alone cannot explain prior settlement. Voucher units record Testnet activity.
 
-# Active offers, tariff bounds, fee-scaled escrow, and optional safe GET /health probes
-node ./bin/flop-doctor.mjs offers --budget 5 --model qwen3-14b --probe-miners
+## Use from an agent
 
-# Wallet balance, active/stuck channel scan, and voucher attribution
-node ./bin/flop-doctor.mjs wallet <SS58_ADDRESS>
+Use `--output agent` for one line of JSON, or `--output json` for indented output. Inspect the verdict, origin, confidence, evidence and source errors before acting. Exact amounts use decimal strings. Unknown values are `null` or omitted when the source is inapplicable. Reports can contain public addresses and transaction hashes supplied to or discovered by the check. Use [SKILL.md](SKILL.md) for invocation guidance.
 
-# ComputeChannel forensics & settlement / refund proof
-node ./bin/flop-doctor.mjs channel <0x_CHANNEL_ID> --address <SS58_ADDRESS>
+| Exit | Meaning |
+| --- | --- |
+| 0 | Checks completed with an `ok` or `warn` verdict. |
+| 1 | A finding blocks the requested check, or `--strict` promoted a warning. |
+| 2 | Invalid CLI input. Usage errors go to stderr. |
+| 3 | A required read or diagnostic could not be completed. Inspect the JSON `errors` array. |
 
-# Runtime & SDK compatibility (optionally inspect package.json / node_modules in a dir)
-node ./bin/flop-doctor.mjs runtime --check-dir /path/to/agent-project
+## Test and contribute
 
-# Classify an error string or JSON payload offline
-node ./bin/flop-doctor.mjs diagnose --error '/session/open -> 402 {"minEscrowFlop":"4.4"}'
-
-# Print machine-readable JSON schema & exit codes
-node ./bin/flop-doctor.mjs schema
-```
-
-### Offline Fixture Mode
-
-Every online check supports `--fixture <path>` for reproducible offline testing and CI:
-
-```bash
-node ./bin/flop-doctor.mjs check --fixture ./test/fixtures/congested-testnet.json --budget 5 --output agent
-node ./bin/flop-doctor.mjs faucet --fixture ./test/fixtures/sponsor-only-faucet.json --address 5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj
-```
-
----
-
-## Output Contract & Exit Codes
-
-Every finding carries:
-- `severity`: `ok` | `info` | `warn` | `fail`
-- `confidence`: `confirmed` (verified on-chain or direct signed/first-party read) | `likely` (strong operational match, server/RPC state may vary) | `unknown` (missing evidence; `flop-doctor` refuses to guess)
-
-| Exit Code | Meaning |
-|---|---|
-| `0` | `ok` (or `warn`/`info` when `--strict` is omitted) |
-| `1` | `blocked` (at least one `fail` finding, or `warn` when `--strict` is set) |
-| `2` | Invalid CLI usage, invalid SS58/channel ID, or refused unsafe URL |
-| `3` | Fatal upstream unavailability preventing verification |
-
----
-
-## Testing
-
-```bash
+```sh
+npm ci --ignore-scripts
 npm test
+npm run test:package
+npm run test:live -- testnet
+npm run test:live -- devnet
 ```
 
-Runs 22+ `node:test` checks covering SSRF/URL validation, tariff bounds, fee scaling, sponsor-vs-agent faucet logic, stuck/refunded/pre-cutoff channel attribution, error classification, and deterministic CLI output.
+The unit suite uses synthetic JSON fixtures. `--fixture PATH` replays supported reads offline from a bounded local JSON file. The live commands use public read endpoints and can expose upstream service changes. The workflows in `.github/workflows` run tests, pack and install the candidate, and check the public Testnet and Devnet separately. See [verified compatibility and official sources](docs/compatibility.md) and [release changes](CHANGELOG.md).
 
----
-
-## Limitations (MVP v0.1.0)
-
-- **Pin Maintenance**: `src/profiles.json` pins known Testnet runtime `specVersion` compatibility (`<= 1014042` for `@flop-labs/sdk@0.14.1`) and the Testnet genesis hash. New SDK releases or breaking runtime upgrades require updating `src/profiles.json`.
-- **Single-Block Terminal Forensics**: For `Absent` channels, `channel` relies on FLOPScan's `statusBlockNumber` hint to inspect the finalized block's `Settled` / `TimedOutRefunded` and `assets.Issued` events rather than scanning arbitrary historical blocks.
-- **No Signature Verification of Offers**: `offers` verifies indexer rows against SSRF safety and on-chain `modelRegistry` market prices, but does not verify Ed25519/Sr25519 offer signatures locally (leave cryptographic offer verification to `@flop-labs/sdk` before signing).
-- **Devnet Profile**: `devnet` has RPC/gateway/faucet endpoints pinned, but no default indexer or voucher asset pin.
-
----
-
-## License
-
-[MIT](LICENSE)
+MIT licensed. See [LICENSE](LICENSE).

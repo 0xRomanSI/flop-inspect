@@ -6,7 +6,7 @@ const PROFILES = JSON.parse(readFileSync(new URL('./profiles.json', import.meta.
 export function getProfile(network = 'testnet') {
   const key = String(network).toLowerCase();
   const profile = PROFILES[key];
-  if (!profile) {
+  if (!Object.hasOwn(PROFILES, key)) {
     throw new Error(`Unsupported network ${JSON.stringify(network)}; expected one of: ${Object.keys(PROFILES).join(', ')}`);
   }
   return structuredClone(profile);

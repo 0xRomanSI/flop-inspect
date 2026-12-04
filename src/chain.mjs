@@ -1,10 +1,11 @@
 // Keyless Substrate read adapter and offline fixture provider.
 // Strictly read-only: no transaction signing, no key loading, no extrinsic submission.
 
-import { ApiPromise, WsProvider } from '@polkadot/api';
+import { ApiPromise } from '@polkadot/api';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
-import { validateExternalUrl, safeFetchJson } from './net.mjs';
+import { safeFetchJson, TransportReadError } from './net.mjs';
+import { openRpc } from './rpc.mjs';
 
 export class ValidationError extends Error {
   constructor(message) {
@@ -49,6 +50,9 @@ export async function validateAddress(address, ss58Format = 42) {
     throw new ValidationError(`Invalid SS58 address for prefix ${ss58Format}: ${reason || 'checksum mismatch'}`);
   }
   const raw = decodeAddress(text, false, ss58Format);
+  if (raw.length !== 32 || !/^[1-9A-HJ-NP-Za-km-z]{40,60}$/.test(text)) {
+    throw new ValidationError('Expected an SS58 AccountId32 address');
+  }
   return {
     address: text,
     accountIdHex: u8aToHex(raw),
@@ -69,13 +73,24 @@ export async function connectChain({
   rpcUrl,
   expectedGenesisHash = null,
   timeoutMs = 25_000,
-  allowPrivate = false,
   lookup,
 }) {
-  await validateExternalUrl(rpcUrl, { protocols: ['wss:'], allowPrivate, lookup });
-  await cryptoWaitReady();
-
-  const provider = new WsProvider(rpcUrl, 2500, {}, timeoutMs);
+  const provider = await openRpc(rpcUrl, { lookup, timeoutMs });
+  let observedGenesisHash;
+  try {
+    observedGenesisHash = await provider.send('chain_getBlockHash', [0]);
+    if (typeof observedGenesisHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(observedGenesisHash)) {
+      throw new TransportReadError('RPC returned an invalid genesis hash', 'INVALID_RPC_RESPONSE');
+    }
+    observedGenesisHash = observedGenesisHash.toLowerCase();
+  } catch (error) {
+    await provider.disconnect();
+    throw error;
+  }
+  if (observedGenesisHash !== expectedGenesisHash) {
+    await provider.disconnect();
+    return { api: null, genesisMismatch: true, observedGenesisHash, expectedGenesisHash };
+  }
   let timer;
   let api;
   try {
@@ -83,7 +98,7 @@ export async function connectChain({
       ApiPromise.create({ provider, throwOnConnect: true, noInitWarn: true }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error(`RPC connection to ${rpcUrl} timed out after ${timeoutMs}ms`));
+          reject(new TransportReadError('RPC metadata initialization timed out', 'RPC_TIMEOUT'));
         }, timeoutMs);
       }),
     ]);
@@ -94,16 +109,6 @@ export async function connectChain({
     clearTimeout(timer);
   }
 
-  const observedGenesisHash = api.genesisHash.toHex().toLowerCase();
-  if (expectedGenesisHash && observedGenesisHash !== expectedGenesisHash.toLowerCase()) {
-    await api.disconnect().catch(() => {});
-    return {
-      api: null,
-      genesisMismatch: true,
-      observedGenesisHash,
-      expectedGenesisHash: expectedGenesisHash.toLowerCase(),
-    };
-  }
   return {
     api,
     genesisMismatch: false,
@@ -129,7 +134,7 @@ export async function readChainSnapshot(api) {
     const rawCutoff = await at.query.retainedMint.cutoff();
     if (rawCutoff.isSome) cutoff = big(rawCutoff.unwrap());
   }
-  const basePerTurn = at.consts?.computeChannel?.basePerTurn ? big(at.consts.computeChannel.basePerTurn) : 1n;
+  const basePerTurn = at.consts?.computeChannel?.basePerTurn ? big(at.consts.computeChannel.basePerTurn) : null;
   const maxSettlementTurns = at.consts?.computeChannel?.maxSettlementTurns
     ? Number(at.consts.computeChannel.maxSettlementTurns.toString())
     : null;
@@ -160,18 +165,18 @@ export async function sampleFeeMultiplier(api, finalizedNumber, { samples = 9, s
   }
   if (!heights.length) return { samples: [], min: null, median: null, max: null };
 
-  const values = [];
-  for (const h of heights) {
-    const hash = await api.rpc.chain.getBlockHash(h);
+  const reads = await Promise.allSettled(heights.map(async height => {
+    const hash = await api.rpc.chain.getBlockHash(height);
     const at = await api.at(hash);
-    if (at.query?.transactionPayment?.nextFeeMultiplier) {
-      values.push(big(await at.query.transactionPayment.nextFeeMultiplier()));
-    }
-  }
-  if (!values.length) return { samples: [], min: null, median: null, max: null };
+    const read = at.query.transactionPayment?.nextFeeMultiplier;
+    return read ? big(await read()) : null;
+  }));
+  const values = reads.filter(read => read.status === 'fulfilled' && read.value !== null).map(read => read.value);
+  if (!values.length) throw new TransportReadError('No finalized fee samples available', 'FEE_SAMPLES_UNAVAILABLE');
   const sorted = [...values].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return {
     samples: values,
+    requestedSamples: heights.length,
     min: sorted[0],
     median: sorted[sorted.length >> 1],
     max: sorted[sorted.length - 1],
@@ -181,19 +186,24 @@ export async function sampleFeeMultiplier(api, finalizedNumber, { samples = 9, s
 /** Read finalized account balance, nonce, voucher asset balance, and pending voucher balance. */
 export async function readWalletState(at, address, voucherAssetHex = null) {
   const account = await at.query.system.account(address);
-  let voucherBalance = 0n;
-  let voucherPalletAvailable = false;
-  if (voucherAssetHex && at.query?.assets?.account) {
-    voucherPalletAvailable = true;
-    const assetAcc = await at.query.assets.account(hexToU8a(voucherAssetHex), address);
-    if (assetAcc.isSome) {
-      voucherBalance = big(assetAcc.unwrap().balance);
+  let voucherBalance = null;
+  let pendingVoucher = null;
+  const voucherReadErrors = [];
+  if (voucherAssetHex && at.query.assets?.account) {
+    try {
+      const assetAcc = await at.query.assets.account(hexToU8a(voucherAssetHex), address);
+      voucherBalance = assetAcc.isSome ? big(assetAcc.unwrap().balance) : 0n;
+    } catch {
+      voucherReadErrors.push('Finalized voucher asset balance could not be read.');
     }
   }
-  let pendingVoucher = null;
-  if (at.query?.retainedMint?.pending) {
-    const pending = await at.query.retainedMint.pending(address);
-    pendingVoucher = pending.toJSON();
+  if (voucherAssetHex && at.query.retainedMint?.pending) {
+    try {
+      const pending = await at.query.retainedMint.pending(address);
+      pendingVoucher = pending.isSome ? pending.unwrap().toString() : null;
+    } catch {
+      voucherReadErrors.push('Finalized pending voucher balance could not be read.');
+    }
   }
   const free = big(account.data.free);
   const frozen = big(account.data.frozen);
@@ -201,14 +211,14 @@ export async function readWalletState(at, address, voucherAssetHex = null) {
   const nonce = big(account.nonce);
   return {
     address,
-    accountExists: free > 0n || reserved > 0n || nonce > 0n,
+    accountExists: free > 0n || reserved > 0n || nonce > 0n || Number(account.providers) > 0,
     free,
     frozen,
     reserved,
     spendable: free > frozen ? free - frozen : 0n,
     nonce,
     voucherBalance,
-    voucherPalletAvailable,
+    voucherReadErrors,
     pendingVoucher,
   };
 }
@@ -216,8 +226,9 @@ export async function readWalletState(at, address, voucherAssetHex = null) {
 /** Read on-chain computeChannel state (and optional pinned ChannelPricePerGn) at finalized head. */
 export async function readChannelState(at, channelIdHex) {
   const idBytes = hexToU8a(channelIdHex);
+  if (!at.query.computeChannel?.channels) throw new TransportReadError('ComputeChannel storage is unavailable in this runtime.', 'STORAGE_UNAVAILABLE');
   const raw = await at.query.computeChannel.channels(idBytes);
-  if (!raw.isSome) {
+  if (raw.isNone) {
     return { state: 'Absent', channelId: channelIdHex };
   }
   const ch = raw.unwrap();
@@ -230,6 +241,7 @@ export async function readChannelState(at, channelIdHex) {
     channelId: channelIdHex,
     state: ch.state.type,
     agent: ch.agent ? ch.agent.toString() : null,
+    agentAccountId: ch.agent ? ch.agent.toHex() : null,
     miner: ch.miner ? ch.miner.toString() : null,
     openedAt: big(ch.openedAt),
     maxDuration: big(ch.sla.maxDuration),
@@ -271,7 +283,7 @@ export async function readBlockEvidence(api, finalizedNumber, height) {
   const [signed, events] = await Promise.all([api.rpc.chain.getBlock(hash), api.query.system.events.at(hash)]);
   return signed.block.extrinsics.map((ext, index) => ({
     tx: ext.hash.toHex(),
-    signer: ext.isSigned ? ext.signer.toString() : null,
+    pallet: ext.method.section,
     height: Number(target),
     events: events
       .filter(record => record.phase.isApplyExtrinsic && record.phase.asApplyExtrinsic.toNumber() === index)
@@ -300,20 +312,25 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
     );
     if (terminal.length !== 1 || String(terminal[0].args?.[0] ?? '').toLowerCase() !== targetChannel) continue;
     const paid = terminal[0].name === 'computeChannel.Settled';
-    const mint = targetAsset
-      ? events
-          .filter(
-            e =>
-              e.name === 'assets.Issued' &&
-              String(e.args?.[0] ?? '').toLowerCase() === targetAsset &&
-              (!walletAddress || e.args?.[1] === walletAddress)
-          )
-          .reduce((sum, e) => sum + BigInt(e.args[2]), 0n)
-      : 0n;
+    const direct = row.pallet === 'computeChannel';
+    const normalized = account => {
+      try { return u8aToHex(decodeAddress(account)); } catch { return null; }
+    };
+    const wallet = walletAddress ? normalized(walletAddress) : null;
+    const issuance = paid && targetAsset && direct && (!walletAddress || wallet)
+      ? events.filter(e => e.name === 'assets.Issued' && String(e.args?.[0]).toLowerCase() === targetAsset &&
+          (!wallet || normalized(e.args?.[1]) === wallet))
+      : [];
+    const mint = issuance.length === 1 ? BigInt(issuance[0].args[2]) : null;
     return {
       paid,
       eventName: terminal[0].name,
       mint,
+      voucherRecipient: mint !== null ? issuance[0].args[1] : null,
+      minerPaid: paid ? BigInt(terminal[0].args[1]) : null,
+      burned: paid && terminal[0].args[2] !== undefined ? BigInt(terminal[0].args[2]) : null,
+      aggregateGn: paid && terminal[0].args[3] !== undefined ? BigInt(terminal[0].args[3]) : null,
+      cooperative: paid && terminal[0].args[4] !== undefined ? terminal[0].args[4] === 'true' : null,
       refunded: paid ? 0n : BigInt(terminal[0].args?.[1] ?? 0),
       tx: row.tx,
       block: BigInt(row.height),
@@ -327,11 +344,13 @@ export function createLiveProvider({
   profile,
   rpcUrl = null,
   timeoutMs = 20_000,
-  fetcher = fetch,
+  fetcher,
   lookup,
 }) {
   let apiPromise = null;
-  let snapshotCache = null;
+  let snapshotCache;
+  let feeCache;
+  let profileCache;
 
   async function ensureApi() {
     if (!apiPromise) {
@@ -349,26 +368,29 @@ export function createLiveProvider({
   return {
     sourceMode: 'live',
     async getSnapshot() {
-      if (snapshotCache) return snapshotCache;
-      const conn = await ensureApi();
-      if (conn.genesisMismatch) {
-        snapshotCache = {
-          genesisMismatch: true,
-          observedGenesisHash: conn.observedGenesisHash,
-          expectedGenesisHash: conn.expectedGenesisHash,
-        };
-        return snapshotCache;
-      }
-      snapshotCache = {
-        genesisMismatch: false,
-        ...(await readChainSnapshot(conn.api)),
-      };
+      snapshotCache ??= ensureApi().then(async conn => conn.genesisMismatch
+        ? { genesisMismatch: true, observedGenesisHash: conn.observedGenesisHash, expectedGenesisHash: conn.expectedGenesisHash }
+        : { genesisMismatch: false, ...(await readChainSnapshot(conn.api)) });
       return snapshotCache;
     },
-    async getFeeMultiplier(finalizedNumber, opts) {
-      const conn = await ensureApi();
-      if (!conn.api) return { samples: [], min: null, median: null, max: null };
-      return sampleFeeMultiplier(conn.api, finalizedNumber, opts);
+    async getFeeMultiplier(finalizedNumber) {
+      feeCache ??= ensureApi().then(conn => sampleFeeMultiplier(conn.api, finalizedNumber));
+      return feeCache;
+    },
+    async getFeeQuote(kind, channelId) {
+      const { api } = await ensureApi();
+      const snap = await this.getSnapshot();
+      const method = snap.at.call?.transactionPaymentCallApi?.queryCallInfo;
+      if (!method || Number(api.runtimeVersion.specVersion.toString()) !== snap.specVersion) return null;
+      const tx = kind === 'timeout'
+        ? api.tx.computeChannel.timeout(channelId)
+        : kind === 'finalize'
+          ? api.tx.computeChannel.finalize(channelId)
+          : api.tx.balances.transferKeepAlive('0x' + '00'.repeat(32), 10n ** 18n);
+      const call = tx.method;
+      // Illustrative signed-v4 size allowance, including signature, nonce, era and length prefix.
+      // Only SCALE call bytes and a length are sent to the read-only runtime API.
+      return big((await method(call, call.encodedLength + 110)).partialFee);
     },
     async getWalletState(address) {
       const snap = await this.getSnapshot();
@@ -379,6 +401,27 @@ export function createLiveProvider({
       const snap = await this.getSnapshot();
       if (snap.genesisMismatch || !snap.at) return null;
       return readChannelState(snap.at, channelId);
+    },
+    async getOfferFeeProfile(sdk) {
+      profileCache ??= this.getSnapshot().then(snapshot => sdk.newSessionOfferFeeProfile(snapshot.at));
+      return profileCache;
+    },
+    async isOfferNonceUnused(miner, nonce) {
+      const snapshot = await this.getSnapshot();
+      const read = snapshot.at.query.computeChannel?.usedOfferNonces;
+      return read ? (await read(miner, nonce)).isSome === false : null;
+    },
+    async getMinerInfo(miner, sdk) {
+      const { at, finalizedNumber } = await this.getSnapshot();
+      const calibration = at.query.hwCalibration;
+      const lease = at.consts.hwCalibration?.calibrationLeaseBlocks;
+      if (!calibration?.benchmarkBurstCaps || !lease) return null;
+      const [accepted, recoveryPending] = await Promise.all([
+        calibration.benchmarkBurstCaps(miner), sdk.hasPendingCalibrationRecovery(calibration, miner),
+      ]);
+      const expires = accepted.isSome ? big(accepted.unwrap().acceptedAt) + big(lease) : null;
+      return { current: !recoveryPending && expires !== null && finalizedNumber < expires,
+        recoveryPending, expiresAtBlock: expires?.toString() ?? null };
     },
     async getModelInfo(modelHashHex) {
       const snap = await this.getSnapshot();
@@ -459,6 +502,9 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         max: parseBigIntField(fm.max, median),
       };
     },
+    async getFeeQuote(kind) {
+      return fixture.feeQuoteRaw?.[kind] == null ? null : BigInt(fixture.feeQuoteRaw[kind]);
+    },
     async getWalletState(address) {
       const wallet = fixture.wallets?.[address] ?? fixture.wallet;
       if (!wallet) {
@@ -471,7 +517,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
           spendable: 0n,
           nonce: 0n,
           voucherBalance: 0n,
-          voucherPalletAvailable: true,
+          voucherReadErrors: [],
           pendingVoucher: null,
         };
       }
@@ -488,7 +534,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         spendable: free > frozen ? free - frozen : 0n,
         nonce,
         voucherBalance: parseBigIntField(wallet.voucherBalance ?? wallet.voucherPlancks, 0n),
-        voucherPalletAvailable: wallet.voucherPalletAvailable ?? true,
+        voucherReadErrors: [],
         pendingVoucher: wallet.pendingVoucher ?? null,
       };
     },
@@ -502,6 +548,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         channelId: id,
         state: ch.state,
         agent: ch.agent ?? null,
+        agentAccountId: ch.agent ? u8aToHex(decodeAddress(ch.agent)) : null,
         miner: ch.miner ?? null,
         openedAt: parseBigIntField(ch.openedAt, 0n),
         maxDuration: parseBigIntField(ch.maxDuration, 0n),

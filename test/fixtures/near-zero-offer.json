@@ -24,7 +24,7 @@
     }
   },
   "http": {
-    "https://flopmesh.com/api/session-offers": {
+    "https://mailbox.testnet.flop.network/api/session-offers": {
       "status": 200,
       "data": {
         "data": [

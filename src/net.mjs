@@ -2,6 +2,8 @@
 
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import https from 'node:https';
+import { Readable } from 'node:stream';
 import { sanitizeText } from './format.mjs';
 
 export class UnsafeUrlError extends Error {
@@ -58,23 +60,11 @@ export function isPrivateIp(rawIp) {
     return blockedRanges.some(([base, prefix]) => inCidr4(n, base, prefix));
   }
   if (kind === 6) {
-    if (ip === '::' || ip === '::1') return true;
-    // Dotted IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1
-    const dottedMapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
-    if (dottedMapped) return isPrivateIp(dottedMapped[1]);
-    // Hex-encoded IPv4-mapped IPv6 e.g. ::ffff:7f00:1
-    const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
-    if (hexMapped) {
-      const hi = parseInt(hexMapped[1], 16);
-      const lo = parseInt(hexMapped[2], 16);
-      const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isPrivateIp(v4);
-    }
-    const firstWord = parseInt(ip.split(':')[0] || '0', 16);
-    if ((firstWord & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((firstWord & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((firstWord & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    return false;
+    // Only global unicast is eligible. Exclude documentation and transition ranges.
+    const normalized = new URL(`https://[${ip}]`).hostname.slice(1, -1);
+    const [first, second] = normalized.split(':').map(word => parseInt(word, 16));
+    return (first & 0xe000) !== 0x2000 || first === 0x2002 ||
+      (first === 0x2001 && (second < 0x200 || second === 0xdb8)) || first === 0x3fff;
   }
   return true;
 }
@@ -82,61 +72,103 @@ export function isPrivateIp(rawIp) {
 const BLOCKED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback']);
 
 /** Validate an external URL against protocol, credentials, literal IP, local hostnames, and DNS private-IP resolution. */
-export async function validateExternalUrl(rawUrl, {
+export function parseExternalUrl(rawUrl, {
   protocols = ['https:'],
-  allowPrivate = false,
-  lookup = dns.lookup,
 } = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl));
   } catch {
-    throw new UnsafeUrlError(`Malformed URL: ${sanitizeText(rawUrl, 120)}`);
+    throw new UnsafeUrlError('Malformed URL');
   }
   if (!protocols.includes(parsed.protocol)) {
     throw new UnsafeUrlError(`Refused URL protocol ${parsed.protocol}; allowed: ${protocols.join(', ')}`);
   }
-  if (parsed.username || parsed.password) {
-    throw new UnsafeUrlError('Refused URL containing embedded credentials');
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new UnsafeUrlError('Refused URL containing embedded credentials or a fragment');
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) {
     throw new UnsafeUrlError('Refused URL without hostname');
   }
-  if (!allowPrivate) {
-    if (net.isIP(host) !== 0) {
-      throw new UnsafeUrlError(`Refused literal IP host ${host}`);
-    }
-    if (BLOCKED_HOSTNAMES.has(host) || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
-      throw new UnsafeUrlError(`Refused local/internal hostname ${host}`);
-    }
-    if (!host.includes('.')) {
-      throw new UnsafeUrlError(`Refused single-label hostname ${host}`);
-    }
-    let resolved;
-    try {
-      resolved = await lookup(host, { all: true });
-    } catch (error) {
-      throw new TransportReadError(`DNS lookup failed for ${host}: ${sanitizeText(error?.message, 120)}`, 'DNS_FAILED');
-    }
-    const list = Array.isArray(resolved) ? resolved : [resolved];
-    if (!list.length) {
-      throw new TransportReadError(`DNS lookup returned no addresses for ${host}`, 'DNS_FAILED');
-    }
-    for (const entry of list) {
-      const addr = typeof entry === 'string' ? entry : entry?.address;
-      if (!addr || isPrivateIp(addr)) {
-        throw new UnsafeUrlError(`Refused host ${host} resolving to private or reserved IP`);
-      }
-    }
+  if (net.isIP(host) !== 0) {
+    throw new UnsafeUrlError('Refused literal IP host');
+  }
+  if (BLOCKED_HOSTNAMES.has(host) || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+    throw new UnsafeUrlError('Refused local or internal hostname');
+  }
+  if (!host.includes('.') || host.endsWith('.')) {
+    throw new UnsafeUrlError('Expected a public fully qualified hostname without a trailing dot');
   }
   return parsed;
+}
+
+export async function resolveExternalUrl(rawUrl, {
+  lookup = dns.lookup, timeoutMs = 15_000, ...options
+} = {}) {
+  const url = parseExternalUrl(rawUrl, options);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  let timer;
+  let addresses;
+  try {
+    addresses = await Promise.race([
+      lookup(host, { all: true }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('DNS lookup timed out')), timeoutMs);
+      }),
+    ]);
+  } catch {
+    throw new TransportReadError('Endpoint DNS resolution failed or timed out', 'DNS_FAILED');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!Array.isArray(addresses) || !addresses.length) {
+    throw new TransportReadError('Endpoint DNS returned no address', 'DNS_FAILED');
+  }
+  if (addresses.some(({ address }) => !net.isIP(address) || isPrivateIp(address))) {
+    throw new UnsafeUrlError('Endpoint resolves to a private or reserved address');
+  }
+  return {
+    url,
+    // Node reuses this exact validated DNS answer for the socket, including TLS and SNI.
+    lookup: (_host, opts, callback) => {
+      const eligible = addresses.filter(({ family }) => !opts.family || family === opts.family);
+      if (!eligible.length) return callback(new Error('No eligible address family'));
+      if (opts.all) return callback(null, eligible);
+      return callback(null, eligible[0].address, eligible[0].family);
+    },
+  };
+}
+
+export async function validateExternalUrl(rawUrl, options) {
+  return (await resolveExternalUrl(rawUrl, options)).url;
+}
+
+function getPinned({ url, lookup }, { headers, signal }) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, { lookup, headers, signal, agent: false, rejectUnauthorized: true }, response => {
+      const { statusCode: status, headers: rawHeaders } = response;
+      if (status >= 300 && status < 400) {
+        response.destroy();
+        reject(new TransportReadError('HTTP redirects are disabled', 'REDIRECT'));
+        return;
+      }
+      resolve({
+        status,
+        ok: status >= 200 && status < 300,
+        headers: new Headers(rawHeaders),
+        body: Readable.toWeb(response),
+      });
+    });
+    request.once('error', reject);
+  });
 }
 
 /** Read a response body up to maxBytes to prevent memory exhaustion from untrusted endpoints. */
 async function readBoundedText(response, maxBytes) {
   const contentLength = response.headers?.get?.('content-length');
   if (contentLength && Number(contentLength) > maxBytes) {
+    await response.body?.cancel().catch(() => {});
     throw new TransportReadError(`Response exceeded ${maxBytes} byte limit`, 'RESPONSE_TOO_LARGE');
   }
   if (!response.body || typeof response.body.getReader !== 'function') {
@@ -170,29 +202,28 @@ async function readBoundedText(response, maxBytes) {
 export async function safeFetchJson(rawUrl, {
   timeoutMs = 15_000,
   maxBytes = 512 * 1024,
-  fetcher = fetch,
+  fetcher,
   lookup = dns.lookup,
-  allowPrivate = false,
   accept = 'application/json',
 } = {}) {
-  const parsed = await validateExternalUrl(rawUrl, { protocols: ['https:'], allowPrivate, lookup });
+  const target = await resolveExternalUrl(rawUrl, { protocols: ['https:'], lookup, timeoutMs });
+  const parsed = target.url;
   const started = Date.now();
   let response;
   try {
-    response = await fetcher(parsed.href, {
+    const options = {
       method: 'GET',
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: accept,
-        'User-Agent': 'flop-doctor/0.1.0',
+        'User-Agent': 'flop-doctor',
       },
-    });
+    };
+    response = await (fetcher ? fetcher(parsed.href, options) : getPinned(target, options));
   } catch (error) {
-    throw new TransportReadError(
-      `GET ${parsed.origin}${parsed.pathname} failed: ${sanitizeText(error?.message, 160)}`,
-      'FETCH_FAILED'
-    );
+    if (error instanceof TransportReadError) throw error;
+    throw new TransportReadError(`GET ${parsed.origin} failed or timed out`, 'FETCH_FAILED');
   }
   const latencyMs = Date.now() - started;
   const rawText = await readBoundedText(response, maxBytes);
