@@ -24,6 +24,7 @@ test('the census classifies every state and never sums escrow of Closed records'
   assert.equal(census.recoverableNowEscrowRaw, '3686000000000000000');
   assert.equal(census.lockedEscrowRaw, '7186000000000000000');
   assert.equal(census.extrapolation, null);
+  assert.equal(census.totalsBasis, 'observed_complete');
   assert.deepEqual(census.largestRecoverable.map(row => row.recoveryCall),
     ['computeChannel.timeout', 'computeChannel.expire_force_open']);
   assert.ok(result.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
@@ -34,7 +35,9 @@ test('the census classifies every state and never sums escrow of Closed records'
 test('a bounded census is marked partial with lower-bound totals', async () => {
   const result = await checkEscrow({ provider: createFixtureProvider(fixture, { profile }), maxRecords: 2 });
   assert.equal(result.data.escrowCensus.coverage.complete, false);
-  assert.ok(result.findings.some(f => f.code === 'ESCROW_CENSUS_PARTIAL'));
+  assert.equal(result.data.escrowCensus.totalsBasis, 'observed_lower_bound');
+  const partial = result.findings.find(f => f.code === 'ESCROW_CENSUS_PARTIAL');
+  assert.match(partial.summary, /^Observed: .*lower bounds for the network\./);
   const stuck = result.findings.find(f => f.code === 'ESCROW_STUCK_RECOVERABLE');
   if (stuck) assert.equal(stuck.confidence, 'likely');
 });
@@ -50,6 +53,11 @@ test('a uniform key-space fraction yields a labelled estimate, never a confirmed
   assert.equal(estimate.estimatedTotalRecords, 28);
   assert.equal(estimate.estimatedRecoverableCount, 8);
   assert.equal(estimate.estimatedRecoverableEscrowFlop, '14.744000');
+  // Observed totals stay unscaled; the estimate is labelled separately in the summary.
+  assert.equal(result.data.escrowCensus.totalsBasis, 'observed_lower_bound');
+  assert.equal(result.data.escrowCensus.lockedEscrowRaw, '7186000000000000000');
+  const summary = result.findings.find(f => f.code === 'ESCROW_CENSUS_PARTIAL').summary;
+  assert.ok(summary.indexOf('Observed:') < summary.indexOf('Statistical estimate, not an observation:'));
 });
 
 test('the census reports a read failure instead of empty totals', async () => {

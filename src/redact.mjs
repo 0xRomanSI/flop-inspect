@@ -7,7 +7,7 @@ const metrics = {
   offersSummary: ['totalOffers', 'rejected', 'withinBudget', 'failedPages', 'partial',
     'signaturesVerified', 'passesSampledChainChecks', 'conflictingNonces', 'pagesRead', 'rowsScanned', 'tariffKnown', 'scanComplete'],
   preflight: ['chainBlocked', 'mode', 'status', 'feeCongestion', 'cheapestTotalKind'],
-  escrowCensus: ['finalizedBlock', 'lockedEscrowFlop', 'recoverableNowCount', 'recoverableNowEscrowFlop',
+  escrowCensus: ['finalizedBlock', 'totalsBasis', 'lockedEscrowFlop', 'recoverableNowCount', 'recoverableNowEscrowFlop',
     'fullRefundEligibleEscrowFlop', 'recoverableDistinctAgents', 'maxBlocksOverdue'],
   runtime: ['specVersion', 'transactionVersion', 'expectedTransactionVersion'],
   terminalProof: ['block', 'outcome', 'paid', 'cooperative', 'authenticatedFinality', 'stateInclusionVerified',
@@ -29,6 +29,7 @@ const enums = {
   'preflight.status': ['blocked', 'estimated', 'estimated_affordable', 'inconclusive'],
   'preflight.feeCongestion': ['normal', 'elevated', 'high'],
   'preflight.cheapestTotalKind': ['upper_bound', 'lower_bound', 'unknown'],
+  'escrowCensus.totalsBasis': ['observed_complete', 'observed_lower_bound'],
 };
 
 export function redactReport(report) {

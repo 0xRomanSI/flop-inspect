@@ -107,6 +107,8 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
   }
   data.escrowCensus = {
     evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
+    // The counts and sums below are observed. Only `extrapolation` is a statistical estimate.
+    totalsBasis: census.complete ? 'observed_complete' : 'observed_lower_bound',
     finalizedBlock: finalized.toString(), finalizedHash: census.at.hash ?? null,
     coverage: {
       complete: census.complete, recordsScanned: census.records.length, pagesRead: census.pages,
@@ -138,8 +140,9 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
     code: census.complete ? 'ESCROW_CENSUS_COMPLETE' : 'ESCROW_CENSUS_PARTIAL', category: 'escrow', severity: 'info',
     confidence: 'confirmed', origin: null,
     title: census.complete ? 'Escrow census covers every channel record' : 'Escrow census covers a bounded prefix of channel records',
-    summary: `Scanned ${scope} at finalized block ${finalized}. ${flop(sum(lockedKeys))} FLOP is held by ${count(lockedKeys)} channel(s) that are not closed.${
-      data.escrowCensus.extrapolation ? ` The scan covers ${(data.escrowCensus.extrapolation.keySpaceCovered * 100).toFixed(1)}% of the uniform key space; the network-wide estimate is about ${data.escrowCensus.extrapolation.estimatedTotalRecords} records and ${data.escrowCensus.extrapolation.estimatedRecoverableEscrowFlop} FLOP recoverable.` : ''}`,
+    summary: `Observed: ${flop(sum(lockedKeys))} FLOP is held by ${count(lockedKeys)} channel(s) that are not closed, in ${scope} at finalized block ${finalized}${
+      census.complete ? '.' : '. These observed totals are lower bounds for the network.'}${
+      data.escrowCensus.extrapolation ? ` Statistical estimate, not an observation: the scan covers ${(data.escrowCensus.extrapolation.keySpaceCovered * 100).toFixed(1)}% of the uniform key space, which scales to about ${data.escrowCensus.extrapolation.estimatedTotalRecords} records and ${data.escrowCensus.extrapolation.estimatedRecoverableEscrowFlop} FLOP recoverable network-wide.` : ''}`,
     evidence: data.escrowCensus.coverage,
     recommendations: census.complete ? [] : [`Raise --max-records (up to ${CENSUS_MAX_RECORDS}) for fuller coverage.`],
   }));
