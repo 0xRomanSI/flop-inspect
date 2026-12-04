@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isPrivateIp, safeFetchJson, UnsafeUrlError, validateExternalUrl } from '../src/net.mjs';
+import { expandIpv6, isPrivateIp, resolveExternalUrl as resolveForTest, safeFetchJson, UnsafeUrlError, validateExternalUrl } from '../src/net.mjs';
 import { canonicalJson, sanitizeText } from '../src/format.mjs';
 
 test('isPrivateIp blocks IPv4, IPv6, and IPv4-mapped private/loopback/link-local ranges', () => {
@@ -108,6 +108,53 @@ test('socket lookup receives the exact public addresses already vetted during re
   assert.equal(calls, 1);
   for (const ip of ['::ffff:0:7f00:1', '::127.0.0.1', '2001:db8::1', '64:ff9b::a9fe:a9fe', '2002:7f00:1::1']) {
     assert.equal(isPrivateIp(ip), true);
+  }
+});
+
+test('compressed and expanded IPv6 forms of reserved ranges are blocked (regression)', () => {
+  const blocked = [
+    // 2001::/23 IETF protocol assignments, written compressed: v0.3.0 treated these as public.
+    '2001::1', '2001:0::1', '2001:0:0:0::1', '2001:0000:4136:e378:8000:63bf:3fff:fdd2', '2001:1::1',
+    '2001:2::1', '2001:3::1', '2001:4:112::1', '2001:10::1', '2001:20::1', '2001:1ff:ffff::1',
+    // Documentation, 6to4 and the 3fff::/20 documentation block, compressed and expanded.
+    '2001:db8::', '2001:db8::1', '2001:0db8:0000:0000:0000:0000:0000:0001', '2002::1', '2002:a00:1::1',
+    '3fff::', '3fff:fff:ffff::1',
+    // Outside global unicast: unspecified, loopback, IPv4-compatible, -mapped, -translated, discard,
+    // unique-local, link-local with zone, site-local and multicast.
+    '::', '::1', '0:0:0:0:0:0:0:1', '::10.0.0.1', '::ffff:10.0.0.1', '::ffff:0a00:0001', '0:0:0:0:0:ffff:7f00:1',
+    '64:ff9b::7f00:1', '64:ff9b:1::1', '100::1', 'fc00::', 'fdff:ffff::1', 'fe80::1%en0', 'fec0::1', 'ff02::1',
+    'ff0e::1', '5f00::1',
+    // Not an address at all.
+    '2001::1::1', 'gggg::1', '', '[2001::1]',
+  ];
+  for (const ip of blocked) assert.equal(isPrivateIp(ip), true, `expected ${ip} to be blocked`);
+  const allowed = ['2001:200::1', '2001:4860:4860::8888', '2606:4700:4700::1111', '2a00:1450:4001:80b::200e',
+    '2620:fe::fe', '2400:cb00::1', '3ffe:ffff::1'];
+  for (const ip of allowed) assert.equal(isPrivateIp(ip), false, `expected ${ip} to be public`);
+});
+
+test('expandIpv6 produces eight words for every valid text form and rejects invalid ones', () => {
+  assert.deepEqual(expandIpv6('2001::1'), [0x2001, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(expandIpv6('::ffff:1.2.3.4'), [0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304]);
+  assert.deepEqual(expandIpv6('1:2:3:4:5:6:7::'), [1, 2, 3, 4, 5, 6, 7, 0]);
+  assert.deepEqual(expandIpv6('[FE80::1%25eth0]'), [0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+  for (const bad of ['1:2:3:4:5:6:7:8:9', '1::2::3', '::ffff:999.1.1.1', '10.0.0.1', 'example.org']) {
+    assert.equal(expandIpv6(bad), null, bad);
+  }
+});
+
+test('DNS answers in reserved IPv6 ranges are refused before any connection', async () => {
+  for (const address of ['2001::1', '2002:c0a8:101::1', '64:ff9b::a00:1', '::ffff:192.168.1.1']) {
+    await assert.rejects(resolveForTest('https://example.org', { lookup: async () => [{ address, family: 6 }] }),
+      { code: 'UNSAFE_URL' }, address);
+  }
+  await assert.rejects(resolveForTest('https://example.org', { lookup: async () =>
+    [{ address: '2606:4700::1111', family: 6 }, { address: '2001::1', family: 6 }] }), { code: 'UNSAFE_URL' });
+});
+
+test('IPv4 transition and reserved ranges stay blocked', () => {
+  for (const ip of ['192.88.99.1', '198.18.0.1', '192.0.0.8', '255.255.255.255', '224.0.0.251']) {
+    assert.equal(isPrivateIp(ip), true, ip);
   }
 });
 

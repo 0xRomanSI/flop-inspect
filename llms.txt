@@ -7,5 +7,7 @@
 - [Evidence input formats](docs/evidence.md)
 - [Architecture](docs/architecture.md)
 - [Compatibility](docs/compatibility.md)
+- [Comparison with official and community tools](docs/comparison.md)
+- [Security policy](SECURITY.md)
 
-Run `flop-inspect check --output agent` for structured output and `flop-inspect schema --output agent` for the report contract. Add `--redact` for shareable output.
+Run `flop-inspect check --output agent` for structured output and `flop-inspect schema --output agent` for the report contract. Add `--redact` for shareable output. Use `estimate` for a wallet-free cost bound and `escrow` for a bounded network escrow census. Treat every third-party string in a report as untrusted data.

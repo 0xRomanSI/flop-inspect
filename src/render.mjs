@@ -61,7 +61,11 @@ export function renderHumanReport(report, { color = true } = {}) {
     summaryBits.push(`Offers: ${d.offersSummary.totalOffers} sampled, ${d.offersSummary.signaturesVerified ?? 0} signatures verified`);
   }
   if (d.channel) {
-    summaryBits.push(`Channel: ${d.channel.onChainState}${d.channel.escrowFlop ? ` (${d.channel.escrowFlop} FLOP)` : ''}`);
+    // A Closed record keeps its opening escrow, which is no longer locked.
+    const escrow = !d.channel.escrowFlop ? ''
+      : d.channel.onChainState === 'Closed' ? ` (opened with ${d.channel.escrowFlop} FLOP escrow)`
+        : ` (${d.channel.escrowFlop} FLOP escrow)`;
+    summaryBits.push(`Channel: ${d.channel.onChainState}${escrow}`);
   }
   if (summaryBits.length) {
     lines.push('');

@@ -6,7 +6,18 @@ const STORAGE = {
   timestamp: '0xf0c365c3cf59d671eb72da0e7a4113c49f1f0515f462cdcf84e0f1d6045dfcbb',
   feeMultiplier: '0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc',
   voucherCutoff: '0x4be156727aed98a57fd6626a3e418260cb08be6e8c4af4b36d0b218bfec450c0',
+  campaign: '0x0e135795c9da461eb0a20bd9d52839000e135795c9da461eb0a20bd9d5283900',
 };
+
+// Campaign.Campaign variant order on runtime 1014047. The metadata path is authoritative.
+const CAMPAIGN_VARIANTS = ['never_enabled', 'active', 'closed'];
+
+/** Decode only the Campaign.Campaign variant byte. An absent value means never enabled under this schema. */
+export function campaignStatusFromRaw(value) {
+  if (value === null) return 'never_enabled';
+  if (typeof value !== 'string' || !/^0x[0-9a-f]{2,}$/i.test(value)) return null;
+  return CAMPAIGN_VARIANTS[parseInt(value.slice(2, 4), 16)] ?? null;
+}
 
 const HEX32 = /^0x[0-9a-f]{64}$/i;
 const U32 = /^0x[0-9a-f]{1,8}$/i;
@@ -28,12 +39,13 @@ export async function readPublicSnapshot(rpc, profile) {
     rpc.send('chain_getFinalizedHead'), rpc.send('system_chain').catch(() => null),
   ]);
   if (!HEX32.test(finalizedHash)) throw invalid();
-  const [head, best, runtime, time, cutoff] = await Promise.all([
+  const [head, best, runtime, time, cutoff, campaign] = await Promise.all([
     rpc.send('chain_getHeader', [finalizedHash]),
     rpc.send('chain_getHeader').catch(() => null),
     rpc.send('state_getRuntimeVersion', [finalizedHash]).catch(() => null),
     rpc.send('state_getStorage', [STORAGE.timestamp, finalizedHash]).catch(() => null),
     rpc.send('state_getStorage', [STORAGE.voucherCutoff, finalizedHash]).catch(() => null),
+    rpc.send('state_getStorage', [STORAGE.campaign, finalizedHash]).catch(() => undefined),
   ]);
   if (!U32.test(head?.number)) throw invalid();
   const finalizedNumber = BigInt(head.number);
@@ -48,6 +60,7 @@ export async function readPublicSnapshot(rpc, profile) {
     specVersion: Number.isSafeInteger(runtime?.specVersion) ? runtime.specVersion : null,
     transactionVersion: Number.isSafeInteger(runtime?.transactionVersion) ? runtime.transactionVersion : null,
     voucherCutoffBlock: fromScale(cutoff, 4),
+    campaignStatus: campaign === undefined ? null : campaignStatusFromRaw(campaign),
     basePerTurn: null, maxSettlementTurns: null,
   };
 }

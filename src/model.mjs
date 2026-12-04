@@ -23,6 +23,20 @@ function defaultOrigin(code, severity) {
   return 'unknown';
 }
 
+/**
+ * Attribute a transport failure without overstating what the client can observe. DNS and connection
+ * failures look the same from here whether the cause is the local resolver, a network policy or the
+ * endpoint, so they stay `unknown` unless the endpoint was supplied by the user.
+ */
+export function transportFailure(error, { userSupplied = false } = {}) {
+  const code = error?.code ?? null;
+  if (code === 'UNSAFE_URL') return { code, origin: 'configuration', confidence: 'confirmed' };
+  if (code === 'DNS_FAILED' && userSupplied) return { code, origin: 'configuration', confidence: 'likely' };
+  if (code === 'RPC_METHOD_REFUSED' || code === 'RPC_LIMIT') return { code, origin: 'local_implementation', confidence: 'confirmed' };
+  if (code === 'RPC_READ_REJECTED') return { code, origin: 'upstream', confidence: 'likely' };
+  return { code, origin: 'unknown', confidence: 'likely' };
+}
+
 /** Create a normalized diagnostic finding. */
 export function finding({
   code,
@@ -133,7 +147,7 @@ export const SCHEMA_DOC = {
   severities: SEVERITIES,
   confidences: CONFIDENCES,
   origins: ['configuration', 'compatibility', 'upstream', 'local_implementation', 'unknown', null],
-  commands: ['check', 'network', 'faucet', 'offers', 'preflight', 'wallet', 'channel', 'runtime', 'diagnose', 'receipt', 'readiness', 'checkpoint', 'schema'],
+  commands: ['check', 'network', 'faucet', 'offers', 'preflight', 'estimate', 'escrow', 'wallet', 'channel', 'runtime', 'diagnose', 'receipt', 'readiness', 'checkpoint', 'schema'],
   outputModes: ['human', 'json', 'agent'],
   guarantees: {
     readOnly: true,

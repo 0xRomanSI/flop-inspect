@@ -9,7 +9,16 @@
     "specName": "flop-testnet",
     "specVersion": 1014042,
     "transactionVersion": 2,
-    "voucherCutoffBlock": "448897"
+    "voucherCutoffBlock": "448897",
+    "campaign": {
+      "status": "active",
+      "activatedAtMs": "1795000000000",
+      "expiresAtMs": "1803826260000",
+      "instruments": [
+        "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee"
+      ],
+      "closeReason": null
+    }
   },
   "wallets": {
     "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj": {
@@ -28,10 +37,54 @@
       "escrow": "3500000000000000000"
     },
     "0x2222222222222222222222222222222222222222222222222222222222222222": {
-      "state": "Absent"
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000",
+      "state": "Closed",
+      "openedAt": "555000"
     },
     "0x3333333333333333333333333333333333333333333333333333333333333333": {
-      "state": "Absent"
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000",
+      "state": "Closed",
+      "openedAt": "439500"
+    },
+    "0x5555555555555555555555555555555555555555555555555555555555555555": {
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "186000000000000000",
+      "state": "PendingAck",
+      "openedAt": "558500",
+      "ackDeadline": "559100"
+    },
+    "0x6666666666666666666666666666666666666666666666666666666666666666": {
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000",
+      "state": "PendingAck",
+      "openedAt": "559800",
+      "ackDeadline": "560400"
+    },
+    "0x7777777777777777777777777777777777777777777777777777777777777777": {
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000",
+      "state": "Closed",
+      "openedAt": "550000"
+    },
+    "0x8888888888888888888888888888888888888888888888888888888888888888": {
+      "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj",
+      "miner": "5DUKcejgUuKr3HYXepQAVHw5DGLdgxZNcVnMM3mhcERnasJ7",
+      "maxDuration": "1200",
+      "escrow": "3500000000000000000",
+      "state": "Frozen",
+      "openedAt": "550000"
     }
   },
   "blocks": {
@@ -40,7 +93,10 @@
         "tx": "0xaaaa000000000000000000000000000000000000000000000000000000000001",
         "height": 557000,
         "events": [
-          { "name": "system.ExtrinsicSuccess", "args": [] },
+          {
+            "name": "system.ExtrinsicSuccess",
+            "args": []
+          },
           {
             "name": "computeChannel.TimedOutRefunded",
             "args": [
@@ -56,7 +112,10 @@
         "tx": "0xbbbb000000000000000000000000000000000000000000000000000000000002",
         "height": 440000,
         "events": [
-          { "name": "system.ExtrinsicSuccess", "args": [] },
+          {
+            "name": "system.ExtrinsicSuccess",
+            "args": []
+          },
           {
             "name": "computeChannel.Settled",
             "args": [
@@ -84,6 +143,12 @@
             "status": "TimedOutRefunded",
             "openedBlock": 555000,
             "statusBlockNumber": 557000
+          },
+          {
+            "channelId": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "status": "PendingAck",
+            "openedBlock": 558500,
+            "statusBlockNumber": 558500
           }
         ]
       }
@@ -104,5 +169,12 @@
         "agent": "5CmWtLpjZ1vAa2aE3zyYA2Urtc7oDWFHaV4gteXcXbvM5hcj"
       }
     }
+  },
+  "terminalBlocks": {
+    "0x3333333333333333333333333333333333333333333333333333333333333333": "440000"
+  },
+  "feeQuoteRaw": {
+    "timeout": "1600000000000000000",
+    "expire_force_open": "1500000000000000000"
   }
 }

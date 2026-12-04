@@ -19,6 +19,7 @@ import { checkRuntime } from './checks/runtime.mjs';
 import { checkFaucet } from './checks/faucet.mjs';
 import { checkOffers } from './checks/offers.mjs';
 import { checkChannel } from './checks/channel.mjs';
+import { checkEscrow, CENSUS_DEFAULT_RECORDS, CENSUS_MAX_RECORDS } from './checks/escrow.mjs';
 import { checkWallet } from './checks/wallet.mjs';
 import { diagnoseErrorInput } from './checks/diagnose.mjs';
 import { renderHumanReport } from './render.mjs';
@@ -39,8 +40,10 @@ Commands:
   faucet      Check faucet readiness (distinguishes sponsor exhaustion from agent lane)
   offers      Compare gateway catalog, sampled offers and verified chain checks
   preflight   Estimate paid session opening affordability with public wallet and fee evidence
+  estimate    Estimate one-turn session cost from signed offers and the SDK tariff bound, no wallet needed
+  escrow      Census of finalized ComputeChannel escrow: active, recoverable and stuck funds (bounded)
   wallet      Inspect finalized balance, nonce, voucher holdings and available channel hints
-  channel     Inspect ComputeChannel state, timeout/finalize eligibility, and settlement proof
+  channel     Inspect ComputeChannel state, recovery eligibility, and the located closing event
   runtime     Check chain runtime specVersion against SDK compatibility (and optional --check-dir)
   diagnose    Classify FLOP error messages, HTTP 402/503 payloads, or AggregateError JSON offline
   receipt     Verify an offline cooperative receipt signature with a supplied agent public key
@@ -65,16 +68,17 @@ Global options:
 
 Command-specific options:
   --address <ss58>             Public wallet address (required by preflight)
-  --budget <flop>              Session budget in FLOP (required by preflight)
+  --budget <flop>              Session budget in FLOP (required by preflight, optional for estimate)
   --model <slug|hash>          Filter by gateway model slug substring or exact model hash
   --prompt-bytes <n>           Estimated prompt size in bytes (default: 1024)
   --max-tokens <n>             Estimated output tokens (default: 640)
   --indexer <https-origin>     Select a public offer feed (up to 3)
   --probe-miners               Perform bounded read-only GET /health probes on top safe miner endpoints
   --channel <0x...>            Channel ID to include in 'check'
+  --max-records <n>            Channel records the escrow census reads (default: 10000, max: 50000)
   --sdk-version <semver>       Evaluate a specific @flop-labs/sdk version in 'runtime'
   --check-dir <path>           Inspect package.json/node_modules/pyproject.toml in a directory
-  --at-block <height>          Verify a terminal channel event at this finalized height
+  --at-block <height>          Check this finalized block for the closing event instead of searching
   --error <text>               Redacted error string or JSON to classify in 'diagnose'
   --stdin                      Read error text or JSON from stdin in 'diagnose'
   --evidence <path>            Bounded public receipt or checkpoint JSON file
@@ -89,7 +93,7 @@ Exit codes:
 const VALUE_FLAGS = new Set([
   'network', 'output', 'timeout', 'fixture', 'rpc',
   'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
-  'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'evidence', 'trust', 'compare-rpc',
+  'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'evidence', 'trust', 'compare-rpc', 'max-records',
 ]);
 
 export function parseArgs(argv) {
@@ -212,7 +216,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     return 2;
   }
 
-  let timeoutMs, promptBytes, maxTokens, atBlock = null;
+  let timeoutMs, promptBytes, maxTokens, maxRecords, atBlock = null;
   // Validate locally. Fixture and diagnose modes do not perform DNS lookups.
   let address = flags.address ?? null;
   let channelId = flags.channel ?? null;
@@ -220,6 +224,9 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     timeoutMs = flags.timeout !== undefined ? parsePositiveInt(flags.timeout, 'timeout', 1000, 60000) : 20_000;
     promptBytes = flags['prompt-bytes'] !== undefined ? parsePositiveInt(flags['prompt-bytes'], 'prompt-bytes', 1, 1_000_000) : 1024;
     maxTokens = flags['max-tokens'] !== undefined ? parsePositiveInt(flags['max-tokens'], 'max-tokens', 1, 100_000) : 640;
+    maxRecords = flags['max-records'] !== undefined
+      ? parsePositiveInt(flags['max-records'], 'max-records', 1, CENSUS_MAX_RECORDS) : CENSUS_DEFAULT_RECORDS;
+    if (flags['max-records'] !== undefined && command !== 'escrow') throw new ValidationError('--max-records is available for escrow');
 
     if (command !== 'diagnose' && positionals.length > (['wallet', 'channel'].includes(command) ? 1 : 0)) {
       throw new ValidationError('Unexpected positional argument');
@@ -364,12 +371,12 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     const walletCheck = () => checkWallet({ provider, profile, address });
     const channelCheck = () => checkChannel({ provider, profile, channelId, address, atBlock });
     let result;
-    if (command === 'preflight') {
+    if (command === 'preflight' || command === 'estimate') {
       const [network, offers] = await Promise.all([
         networkCheck({ light: true, includeServices: false }), offerCheck({ quoteOpen: true }),
       ]);
-      const preflight = await assessPreflight({ provider, address, offers: offers.data.offers,
-        budgetFlop: flags.budget, networkFindings: network.findings });
+      const preflight = await assessPreflight({ provider, address: command === 'preflight' ? address : null,
+        offers: offers.data.offers, budgetFlop: flags.budget ?? null, networkFindings: network.findings });
       result = mergeCheckOutputs([network, offers, preflight]);
     } else if (command === 'check') {
       const checks = [['network', () => networkCheck()], ['faucet', faucetCheck],
@@ -383,7 +390,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       }));
     } else {
       const actions = { network: () => networkCheck({ light: flags.light }),
-        runtime: runtimeCheck, faucet: faucetCheck, offers: offerCheck, wallet: walletCheck, channel: channelCheck };
+        runtime: runtimeCheck, faucet: faucetCheck, offers: offerCheck, wallet: walletCheck, channel: channelCheck,
+        escrow: () => checkEscrow({ provider, maxRecords }) };
       result = await actions[command]();
     }
 

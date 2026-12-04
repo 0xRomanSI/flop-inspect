@@ -126,11 +126,10 @@ export async function connectChain({
   };
 }
 
-/** Read finalized account balance, nonce, voucher asset balance, and pending voucher balance. */
+/** Read finalized account balance, nonce and voucher asset balance. */
 export async function readWalletState(at, address, voucherAssetHex = null) {
   const account = await at.query.system.account(address);
   let voucherBalance = null;
-  let pendingVoucher = null;
   const voucherReadErrors = [];
   if (voucherAssetHex && at.query.assets?.account) {
     try {
@@ -140,14 +139,9 @@ export async function readWalletState(at, address, voucherAssetHex = null) {
       voucherReadErrors.push('Finalized voucher asset balance could not be read.');
     }
   }
-  if (voucherAssetHex && at.query.retainedMint?.pending) {
-    try {
-      const pending = await at.query.retainedMint.pending(address);
-      pendingVoucher = pending.isSome ? pending.unwrap().toString() : null;
-    } catch {
-      voucherReadErrors.push('Finalized pending voucher balance could not be read.');
-    }
-  }
+  // RetainedMint.Pending holds the current block's reward units only and is empty between blocks,
+  // so a finalized read cannot describe a wallet. The field stays null for one minor version.
+  const pendingVoucher = null;
   const free = big(account.data.free);
   const frozen = big(account.data.frozen);
   const reserved = big(account.data.reserved);
@@ -166,6 +160,8 @@ export async function readWalletState(at, address, voucherAssetHex = null) {
   };
 }
 
+export const CHANNEL_STATES = ['Open', 'Settling', 'Closed', 'PendingAck'];
+
 /** Read on-chain computeChannel state (and optional pinned ChannelPricePerGn) at finalized head. */
 export async function readChannelState(at, channelIdHex) {
   const idBytes = hexToU8a(channelIdHex);
@@ -175,23 +171,156 @@ export async function readChannelState(at, channelIdHex) {
     return { state: 'Absent', channelId: channelIdHex };
   }
   const ch = raw.unwrap();
+  const state = ch.state;
   let pricePerGn = null;
   if (at.query?.computeChannel?.channelPricePerGn) {
     const pinned = await at.query.computeChannel.channelPricePerGn(idBytes);
     if (pinned.isSome) pricePerGn = big(pinned.unwrap());
   }
+  const settling = state.isSettling ? state.asSettling : null;
   return {
     channelId: channelIdHex,
-    state: ch.state.type,
+    state: state.type,
+    unrecognizedState: !CHANNEL_STATES.includes(state.type),
     agent: ch.agent ? ch.agent.toString() : null,
     agentAccountId: ch.agent ? ch.agent.toHex() : null,
+    miner: ch.miner ? ch.miner.toString() : null,
+    modelHash: ch.modelHash ? ch.modelHash.toHex() : null,
+    nonce: ch.nonce !== undefined ? big(ch.nonce) : null,
+    openedAt: big(ch.openedAt),
+    lastAttestedAt: ch.lastAttestedAt !== undefined ? big(ch.lastAttestedAt) : null,
+    maxDuration: big(ch.sla.maxDuration),
+    escrow: big(ch.escrow),
+    challengeEnd: settling ? big(settling.challengeEnd) : null,
+    claimedGn: settling?.claimedGn !== undefined ? big(settling.claimedGn) : null,
+    finalRoot: settling?.finalRoot ? settling.finalRoot.toHex() : null,
+    ackDeadline: state.isPendingAck ? big(state.asPendingAck.ackDeadline) : null,
+    pricePerGn,
+  };
+}
+
+/** The fields a census needs from one decoded channel record. */
+function censusRow(channelIdHex, ch) {
+  const state = ch.state;
+  return {
+    channelId: channelIdHex,
+    state: state.type,
+    agent: ch.agent ? ch.agent.toString() : null,
     miner: ch.miner ? ch.miner.toString() : null,
     openedAt: big(ch.openedAt),
     maxDuration: big(ch.sla.maxDuration),
     escrow: big(ch.escrow),
-    challengeEnd: ch.state.isSettling ? big(ch.state.asSettling.challengeEnd) : null,
-    pricePerGn,
+    challengeEnd: state.isSettling ? big(state.asSettling.challengeEnd) : null,
+    ackDeadline: state.isPendingAck ? big(state.asPendingAck.ackDeadline) : null,
   };
+}
+
+/**
+ * Enumerate ComputeChannel.Channels at one finalized block in key order, `pageSize` records per page,
+ * up to `maxRecords`. Each page costs two reads (keys, then values). `complete` is true only when the
+ * enumeration provably reached the end.
+ */
+export async function readChannelCensus(at, { maxRecords = 10_000, pageSize = 250 } = {}) {
+  const storage = at.query.computeChannel?.channels;
+  if (!storage?.entriesPaged) throw new TransportReadError('ComputeChannel storage is unavailable in this runtime.', 'STORAGE_UNAVAILABLE');
+  const records = [];
+  let startKey;
+  let pages = 0;
+  let complete = false;
+  while (records.length < maxRecords) {
+    const size = Math.min(pageSize, maxRecords - records.length);
+    const rows = await storage.entriesPaged({ args: [], pageSize: size, startKey });
+    pages += 1;
+    for (const [key, value] of rows) {
+      if (value.isSome) records.push(censusRow(key.args[0].toHex(), value.unwrap()));
+    }
+    if (rows.length < size) { complete = true; break; }
+    startKey = rows.at(-1)[0].toHex();
+  }
+  if (!complete) {
+    // One more single-record page tells "exactly at the cap" from "more records exist".
+    const next = await storage.entriesPaged({ args: [], pageSize: 1, startKey });
+    pages += 1;
+    complete = next.length === 0;
+  }
+  // Blake2_128Concat keys sort by a uniform hash of the channel ID, so the hash of the last key read
+  // is the share of the key space covered: an unbiased sampling fraction for a partial census.
+  let keySpaceCovered = complete ? 1 : null;
+  const hasher = storage.creator?.meta?.type?.asMap?.hashers?.[0]?.toString?.();
+  if (!complete && hasher === 'Blake2_128Concat' && startKey) {
+    const hash = startKey.slice(2 + 64, 2 + 64 + 32);
+    if (/^[0-9a-f]{32}$/i.test(hash)) keySpaceCovered = Number(BigInt('0x' + hash) * 1_000_000_000n / (1n << 128n)) / 1e9;
+  }
+  return { records, pages, complete, keySpaceCovered, keyHasher: hasher ?? null };
+}
+
+/** Read the voucher campaign lifecycle from Campaign.Campaign. RetainedMint.Cutoff is never cleared. */
+export async function readCampaignState(at) {
+  const read = at.query.campaign?.campaign;
+  if (!read) return { status: 'unavailable', basis: 'storage_unavailable' };
+  let value = await read();
+  if (value?.isNone) return { status: 'never_enabled', basis: 'absent_value' };
+  if (value?.isSome) value = value.unwrap();
+  const activation = item => ({
+    activatedAtMs: item?.activatedAt !== undefined ? item.activatedAt.toString() : null,
+    expiresAtMs: item?.expiresAt !== undefined ? item.expiresAt.toString() : null,
+    instruments: Array.from(item?.deployment?.instruments ?? [], instrument => instrument.toHex().toLowerCase()),
+  });
+  if (value?.isActive) return { status: 'active', basis: 'campaign_storage', ...activation(value.asActive), closeReason: null };
+  if (value?.isClosed) {
+    const closed = value.asClosed;
+    return { status: 'closed', basis: 'campaign_storage', ...activation(closed.activation),
+      closeReason: chainText(closed.reason) || null };
+  }
+  if (value?.isNeverEnabled) return { status: 'never_enabled', basis: 'campaign_storage' };
+  return { status: 'unavailable', basis: 'unrecognized_variant' };
+}
+
+/**
+ * Find the first finalized block whose ComputeChannel record is Closed. Closed is terminal, so the
+ * predicate is monotone between the record's openedAt and the finalized head. Values are decoded with
+ * the finalized runtime type. The caller must confirm the result with a terminal event in that block.
+ */
+export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalizedNumber, {
+  maxSteps = 40, budgetMs = 40_000, now = Date.now,
+} = {}) {
+  const storage = api.query?.computeChannel?.channels;
+  if (!storage?.creator?.meta?.type?.isMap) return { block: null, reason: 'storage_unavailable', steps: 0 };
+  const key = storage.key(channelIdHex);
+  const valueType = api.registry.createLookupType(storage.creator.meta.type.asMap.value);
+  const deadline = now() + budgetMs;
+  let steps = 0;
+  const closedAt = async height => {
+    if (steps >= maxSteps || now() > deadline) throw Object.assign(new Error('budget'), { reason: 'budget' });
+    steps++;
+    let raw;
+    try {
+      const hash = await api.rpc.chain.getBlockHash(height);
+      raw = await api.rpc.state.getStorage(key, hash);
+    } catch {
+      throw Object.assign(new Error('unavailable'), { reason: 'historical_state_unavailable' });
+    }
+    if (raw?.isNone) return false;
+    try {
+      return api.registry.createType(valueType, raw.unwrap()).state.type === 'Closed';
+    } catch {
+      throw Object.assign(new Error('decode'), { reason: 'decode' });
+    }
+  };
+  let lo = BigInt(fromBlock);
+  let hi = BigInt(finalizedNumber);
+  if (lo < 0n || lo > hi) return { block: null, reason: 'invalid_range', steps };
+  try {
+    if (await closedAt(lo)) return { block: lo, reason: null, steps };
+    while (hi - lo > 1n) {
+      const mid = (lo + hi) / 2n;
+      if (await closedAt(mid)) hi = mid;
+      else lo = mid;
+    }
+  } catch (error) {
+    return { block: null, reason: error.reason ?? 'unavailable', steps };
+  }
+  return { block: hi, reason: null, steps };
 }
 
 /** Read modelRegistry verification status and epoch market price for a modelHash. */
@@ -227,59 +356,82 @@ export async function readBlockEvidence(api, finalizedNumber, height) {
   if (signed.block.header.hash.toHex() !== hash.toHex() ||
       big(signed.block.header.number) !== target) throw new Error('Historical RPC block identity is inconsistent');
   const events = await at.query.system.events();
-  return signed.block.extrinsics.map((ext, index) => ({
+  const toRow = ({ event }) => {
+    const name = `${event.section}.${event.method}`;
+    const args = Array.from(event.data, (value, argIndex) => {
+      if (argIndex === 0 && (name === 'assets.Issued' || event.section === 'computeChannel')) {
+        return value.toHex().toLowerCase();
+      }
+      return value.toString();
+    });
+    return { name, args };
+  };
+  const rows = signed.block.extrinsics.map((ext, index) => ({
     tx: ext.hash.toHex(),
     pallet: ext.method.section,
     height: Number(target),
     events: events
       .filter(record => record.phase.isApplyExtrinsic && record.phase.asApplyExtrinsic.toNumber() === index)
-      .map(({ event }) => {
-        const name = `${event.section}.${event.method}`;
-        const args = Array.from(event.data, (value, argIndex) => {
-          if (argIndex === 0 && (name === 'assets.Issued' || event.section === 'computeChannel')) {
-            return value.toHex().toLowerCase();
-          }
-          return value.toString();
-        });
-        return { name, args };
-      }),
+      .map(toRow),
   }));
+  // Runtime hooks can also close channels. Their events carry no extrinsic and never attribute issuance.
+  const hookEvents = events.filter(record => !record.phase.isApplyExtrinsic).map(toRow);
+  if (hookEvents.length) rows.push({ tx: null, pallet: null, phase: 'hook', height: Number(target), events: hookEvents });
+  return rows;
 }
 
-/** Extract terminal Settled / TimedOutRefunded proof and matching agent voucher mint from block rows. */
+const unsignedArg = value => /^\d{1,39}$/.test(String(value ?? '')) ? BigInt(value) : null;
+
+/** Events that close a channel, with the argument positions this release decodes. */
+export const TERMINAL_EVENTS = {
+  'computeChannel.Settled': { outcome: 'settled', paid: true, minerPaidArg: 1 },
+  'computeChannel.TimedOutRefunded': { outcome: 'timeout_refund', refundArg: 1 },
+  'computeChannel.ForceOpenExpired': { outcome: 'force_open_expired', refundArg: 2 },
+  'computeChannel.DegradedRefunded': { outcome: 'degraded_refund', refundArg: 2 },
+  'computeChannel.ToplocEscalationTimedOut': { outcome: 'toploc_inconclusive_refund', refundArg: 2 },
+  'computeChannel.ForwardSettled': { outcome: 'forward_settled', paid: true, minerPaidArg: 3, refundArg: 4 },
+};
+
+/** Extract the terminal event for a channel and any matching agent voucher issuance from block rows. */
 export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherAssetHex) {
   const targetChannel = channelIdHex.toLowerCase();
   const targetAsset = voucherAssetHex ? voucherAssetHex.toLowerCase() : null;
   for (const row of rows) {
     const events = row.events ?? [];
-    if (!events.some(e => e.name === 'system.ExtrinsicSuccess')) continue;
-    const terminal = events.filter(
-      e => ['computeChannel.Settled', 'computeChannel.TimedOutRefunded'].includes(e.name)
-    );
-    if (terminal.length !== 1 || String(terminal[0].args?.[0] ?? '').toLowerCase() !== targetChannel) continue;
-    const paid = terminal[0].name === 'computeChannel.Settled';
+    if (row.phase !== 'hook' && !events.some(e => e.name === 'system.ExtrinsicSuccess')) continue;
+    const terminal = events.filter(e => Object.hasOwn(TERMINAL_EVENTS, e.name) &&
+      String(e.args?.[0] ?? '').toLowerCase() === targetChannel);
+    if (terminal.length !== 1) continue;
+    const spec = TERMINAL_EVENTS[terminal[0].name];
+    const settled = terminal[0].name === 'computeChannel.Settled';
+    const paid = spec.paid === true;
     const direct = row.pallet === 'computeChannel';
     const normalized = account => {
       try { return u8aToHex(decodeAddress(account)); } catch { return null; }
     };
     const wallet = walletAddress ? normalized(walletAddress) : null;
-    const issuance = paid && targetAsset && direct && (!walletAddress || wallet)
+    // Agent voucher issuance is attributed only alongside a direct cooperative-path Settled event.
+    const issuance = settled && targetAsset && direct && (!walletAddress || wallet)
       ? events.filter(e => e.name === 'assets.Issued' && String(e.args?.[0]).toLowerCase() === targetAsset &&
           (!wallet || normalized(e.args?.[1]) === wallet))
       : [];
-    const mint = issuance.length === 1 && wallet ? BigInt(issuance[0].args[2]) : null;
+    const mint = issuance.length === 1 && wallet ? unsignedArg(issuance[0].args[2]) : null;
+    const args = terminal[0].args ?? [];
     return {
+      outcome: spec.outcome,
       paid,
       eventName: terminal[0].name,
       mint,
       voucherRecipient: issuance.length === 1 ? issuance[0].args[1] : null,
-      voucherAttribution: issuance.length === 1 ? (wallet ? 'supplied_recipient_matched' : 'same_extrinsic_candidate') : 'unresolved',
-      minerPaid: paid ? BigInt(terminal[0].args[1]) : null,
-      burned: paid && terminal[0].args[2] !== undefined ? BigInt(terminal[0].args[2]) : null,
-      aggregateGn: paid && terminal[0].args[3] !== undefined ? BigInt(terminal[0].args[3]) : null,
-      cooperative: paid && terminal[0].args[4] !== undefined ? terminal[0].args[4] === 'true' : null,
-      refunded: paid ? 0n : BigInt(terminal[0].args?.[1] ?? 0),
+      voucherAttribution: !settled ? 'not_applicable'
+        : issuance.length === 1 ? (wallet ? 'supplied_recipient_matched' : 'same_extrinsic_candidate') : 'unresolved',
+      minerPaid: spec.minerPaidArg !== undefined ? unsignedArg(args[spec.minerPaidArg]) : null,
+      burned: settled ? unsignedArg(args[2]) : null,
+      aggregateGn: settled ? unsignedArg(args[3]) : null,
+      cooperative: settled && args[4] !== undefined ? args[4] === 'true' : null,
+      refunded: spec.refundArg !== undefined ? unsignedArg(args[spec.refundArg]) : paid ? 0n : null,
       tx: row.tx,
+      viaHook: row.phase === 'hook',
       block: BigInt(row.height),
     };
   }
@@ -293,6 +445,7 @@ export function createLiveProvider({
   timeoutMs = 20_000,
   fetcher,
   lookup,
+  openTransport = openRpc,
 }) {
   let apiPromise = null;
   let rpcPromise;
@@ -302,19 +455,21 @@ export function createLiveProvider({
   let profileCache;
 
   function ensureRpc() {
-    rpcPromise ??= openRpc(rpcUrl || profile.rpcWss, { timeoutMs, lookup });
+    rpcPromise ??= openTransport(rpcUrl || profile.rpcWss, { timeoutMs, lookup });
     return rpcPromise;
   }
 
   function ensureApi() {
     // Metadata uses a separate bounded connection. Its failure cannot close the public-read connection.
-    apiPromise ??= connectChain({ rpcUrl: rpcUrl || profile.rpcWss, expectedGenesisHash: profile.genesisHash,
-      timeoutMs, lookup });
+    apiPromise ??= openTransport(rpcUrl || profile.rpcWss, { timeoutMs, lookup }).then(rpc => connectChain({
+      rpcUrl: rpcUrl || profile.rpcWss, expectedGenesisHash: profile.genesisHash, timeoutMs, lookup, rpc }));
     return apiPromise;
   }
 
   return {
     sourceMode: 'live',
+    rpcOverridden: Boolean(rpcUrl),
+    rpcEndpoint: rpcUrl || profile.rpcWss,
     async getSnapshot() {
       snapshotCache ??= ensureRpc().then(rpc => readPublicSnapshot(rpc, profile));
       return snapshotCache;
@@ -322,7 +477,7 @@ export function createLiveProvider({
     async compareRpc(url) {
       const primary = await this.getSnapshot();
       if (primary.genesisMismatch) return { status: 'unavailable', authenticatedFinality: false };
-      const peer = await openRpc(url, { timeoutMs, lookup });
+      const peer = await openTransport(url, { timeoutMs, lookup });
       try {
         return await comparePublicFinality(await ensureRpc(), peer, primary, profile);
       } finally {
@@ -362,7 +517,10 @@ export function createLiveProvider({
         ? api.tx.computeChannel.timeout(channelId)
         : kind === 'finalize'
           ? api.tx.computeChannel.finalize(channelId)
-          : api.tx.balances.transferKeepAlive('0x' + '00'.repeat(32), 10n ** 18n);
+          : kind === 'expire_force_open'
+            ? api.tx.computeChannel.expireForceOpen?.(channelId)
+            : api.tx.balances.transferKeepAlive('0x' + '00'.repeat(32), 10n ** 18n);
+      if (!tx) return null;
       const call = tx.method;
       // Illustrative signed-v4 size allowance, including signature, nonce, era and length prefix.
       // Only SCALE call bytes and a length are sent to the read-only runtime API.
@@ -375,6 +533,19 @@ export function createLiveProvider({
     async getChannelState(channelId) {
       const snap = await this.getDeepSnapshot();
       return readChannelState(snap.at, channelId);
+    },
+    async getChannelCensus(options) {
+      const snap = await this.getDeepSnapshot();
+      return { ...await readChannelCensus(snap.at, options), at: { number: snap.finalizedNumber, hash: snap.finalizedHash } };
+    },
+    async getCampaignState() {
+      const snap = await this.getDeepSnapshot();
+      return readCampaignState(snap.at);
+    },
+    async locateTerminalBlock(channelId, fromBlock) {
+      const snap = await this.getDeepSnapshot();
+      const { api } = await ensureApi();
+      return locateTerminalBlock(api, channelId, fromBlock, snap.finalizedNumber, { budgetMs: timeoutMs * 2 });
     },
     async getOfferFeeProfile(sdk) {
       profileCache ??= this.getDeepSnapshot().then(snapshot => sdk.newSessionOfferFeeProfile(snapshot.at));
@@ -452,6 +623,8 @@ export function createFixtureProvider(fixture, { profile } = {}) {
 
   return {
     sourceMode: 'fixture',
+    rpcOverridden: false,
+    rpcEndpoint: profile?.rpcWss ?? null,
     async getSnapshot() {
       if (chain.rpcUnavailable) throw new Error('Fixture RPC unavailable');
       if (genesisMismatch) {
@@ -475,6 +648,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         voucherCutoffBlock: chain.voucherCutoffBlock !== undefined && chain.voucherCutoffBlock !== null
           ? parseBigIntField(chain.voucherCutoffBlock)
           : null,
+        campaignStatus: chain.campaign?.status ?? null,
         basePerTurn: parseBigIntField(chain.basePerTurn, 1n),
         maxSettlementTurns: chain.maxSettlementTurns ?? 8,
       };
@@ -543,7 +717,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         nonce,
         voucherBalance: parseBigIntField(wallet.voucherBalance ?? wallet.voucherPlancks, 0n),
         voucherReadErrors: [],
-        pendingVoucher: wallet.pendingVoucher ?? null,
+        pendingVoucher: null,
       };
     },
     async getChannelState(channelId) {
@@ -561,9 +735,35 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         openedAt: parseBigIntField(ch.openedAt, 0n),
         maxDuration: parseBigIntField(ch.maxDuration, 0n),
         escrow: parseBigIntField(ch.escrow, 0n),
+        unrecognizedState: !CHANNEL_STATES.includes(ch.state),
         challengeEnd: ch.challengeEnd !== undefined && ch.challengeEnd !== null ? parseBigIntField(ch.challengeEnd) : null,
+        ackDeadline: ch.ackDeadline !== undefined && ch.ackDeadline !== null ? parseBigIntField(ch.ackDeadline) : null,
         pricePerGn: ch.pricePerGn !== undefined && ch.pricePerGn !== null ? parseBigIntField(ch.pricePerGn) : null,
       };
+    },
+    async getChannelCensus({ maxRecords = 10_000 } = {}) {
+      if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
+      const ids = Object.keys(fixture.channels ?? {}).sort();
+      const records = [];
+      for (const id of ids.slice(0, maxRecords)) {
+        const row = await this.getChannelState(id);
+        if (row.state !== 'Absent') records.push(row);
+      }
+      const snap = await this.getSnapshot();
+      return { records, pages: Math.max(1, Math.ceil(Math.min(ids.length, maxRecords) / 250)),
+        complete: ids.length <= maxRecords, at: { number: snap.finalizedNumber, hash: snap.finalizedHash ?? null } };
+    },
+    async getCampaignState() {
+      if (chain.metadataUnavailable) throw new Error('Fixture metadata unavailable');
+      if (!chain.campaign) return { status: 'unavailable', basis: 'fixture_absent' };
+      const c = chain.campaign;
+      return { status: c.status, basis: 'fixture', activatedAtMs: c.activatedAtMs ?? null, expiresAtMs: c.expiresAtMs ?? null,
+        instruments: c.instruments ?? [], closeReason: c.closeReason ?? null };
+    },
+    async locateTerminalBlock(channelId) {
+      const height = fixture.terminalBlocks?.[channelId.toLowerCase()];
+      return height == null ? { block: null, reason: 'historical_state_unavailable', steps: 0 }
+        : { block: BigInt(height), reason: null, steps: 1 };
     },
     async getModelInfo(modelHashHex) {
       const key = modelHashHex.toLowerCase();

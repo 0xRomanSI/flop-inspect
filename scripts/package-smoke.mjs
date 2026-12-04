@@ -20,7 +20,7 @@ try {
   const [pack] = JSON.parse(run([npm, 'pack', '--ignore-scripts', '--json', '--pack-destination', dir], root));
   const files = pack.files.map(file => file.path);
   assert.ok(files.includes('npm-shrinkwrap.json'));
-  for (const path of files) assert.match(path, /^(?:src\/|bin\/|docs\/|README\.md$|SECURITY\.md$|LICENSE$|SKILL\.md$|llms\.txt$|CHANGELOG\.md$|package\.json$|npm-shrinkwrap\.json$)/);
+  for (const path of files) assert.match(path, /^(?:src\/|bin\/|docs\/|README\.md$|SECURITY\.md$|LICENSE$|NOTICE$|SKILL\.md$|llms\.txt$|CHANGELOG\.md$|package\.json$|npm-shrinkwrap\.json$)/);
   run([npm, 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--no-save',
     '--prefer-offline', '--fetch-retries=1', '--fetch-timeout=25000', join(dir, pack.filename)], dir, 240_000);
   const entry = join(dir, 'node_modules', pkg.name, pkg.bin[pkg.name]);

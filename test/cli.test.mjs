@@ -32,10 +32,14 @@ test('agent output is single-line deterministic JSON with exit codes 0/1/2', () 
   const strict = runCliProc(['offers', '--fixture', join(FIXTURES, 'near-zero-offer.json'), '--budget', '1.0', '--output', 'agent', '--strict']);
   assert.equal(strict.status, 1);
 
-  // Blocked verdict exits 1
-  const blocked = runCliProc(['network', '--fixture', join(FIXTURES, 'congested-testnet.json'), '--output', 'agent']);
-  assert.equal(blocked.status, 1);
-  assert.equal(JSON.parse(blocked.stdout).verdict, 'blocked');
+  // Fee congestion alone is a warning, not a block: affordability is judged from fee quotes
+  const congested = runCliProc(['network', '--fixture', join(FIXTURES, 'congested-testnet.json'), '--output', 'agent']);
+  assert.equal(congested.status, 0);
+  const congestedReport = JSON.parse(congested.stdout);
+  assert.equal(congestedReport.verdict, 'warn');
+  assert.equal(congestedReport.findings.find(f => f.code === 'FEE_CONGESTION_HIGH').severity, 'warn');
+  const congestedStrict = runCliProc(['network', '--fixture', join(FIXTURES, 'congested-testnet.json'), '--output', 'agent', '--strict']);
+  assert.equal(congestedStrict.status, 1);
 
   // Combined check on congested-testnet detects both fee congestion and blocked offers
   const combined = runCliProc(['check', '--fixture', join(FIXTURES, 'congested-testnet.json'), '--budget', '5', '--output', 'agent']);

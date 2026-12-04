@@ -6,10 +6,10 @@ Independent, read-only diagnostics and on-chain forensics for the FLOP Network. 
 
 ## Install
 
-Download `flop-inspect-0.3.0.tgz` and `SHA256SUMS` from the [v0.3.0 release](https://github.com/0xRomanSI/flop-inspect/releases/tag/v0.3.0). Compare the archive’s SHA-256 with the checksum before installing. Run `shasum -a 256 flop-inspect-0.3.0.tgz` on macOS, `sha256sum -c SHA256SUMS` on Linux or `Get-FileHash flop-inspect-0.3.0.tgz -Algorithm SHA256` in PowerShell.
+Download `flop-inspect-0.4.0.tgz` and `SHA256SUMS` from the [v0.4.0 release](https://github.com/0xRomanSI/flop-inspect/releases/tag/v0.4.0). Compare the archive’s SHA-256 with the checksum before installing. Run `shasum -a 256 flop-inspect-0.4.0.tgz` on macOS, `sha256sum -c SHA256SUMS` on Linux or `Get-FileHash flop-inspect-0.4.0.tgz -Algorithm SHA256` in PowerShell.
 
 ```sh
-npm install -g --ignore-scripts ./flop-inspect-0.3.0.tgz
+npm install -g --ignore-scripts ./flop-inspect-0.4.0.tgz
 flop-inspect --version
 flop-inspect network --network testnet --light
 flop-inspect check --network testnet --output agent
@@ -24,10 +24,12 @@ The tarball installs locked dependencies from the public npm registry. For a pro
 | `check` | Combined network, runtime, faucet and offer checks. Add `--address` or `--channel` for wallet and channel diagnostics. |
 | `network --light` | Genesis, finalized head/runtime, lag, timestamp and fee multiplier through metadata-free RPC, plus gateway and indexer checks. Add up to two `--compare-rpc` peers to compare their common finalized block. Omit `--light` for a sample transfer fee quote. |
 | `runtime` and `faucet` | Exact SDK runtime admission, optional project manifest inspection and public faucet identity, funding, health and lane diagnostics. |
-| `offers` | Gateway catalog compared with a bounded sample of indexer offers. Reports signatures, expiry, nonce, fee profile, model, registration, stake, calibration, and reported reliability counters. `--probe-miners` checks up to three public HTTPS origins. |
-| `preflight --address <SS58> --budget <FLOP>` | Compares a sampled candidate’s one-turn escrow plus illustrative open fee against the budget and estimated spendable wallet balance. Use `--model`, `--prompt-bytes` and `--max-tokens` to narrow the estimate. |
-| `wallet <SS58>` | Finalized account, free and reserved balance, voucher asset and pending mint, plus bounded channel hints. |
-| `channel <id> --at-block <height>` | Channel state, escrow, timeout or challenge window, illustrative recovery fee, and successful settlement or refund events at a finalized height. Supply `--address` to match the voucher recipient. |
+| `offers` | Gateway catalog compared with a bounded scan of indexer offers (up to 8 pages). Offers are ranked by budget fit, known tariff and escrow before the 50 most relevant are verified, so the scan order of the indexer does not decide which offers are inspected. Reports signatures, expiry, nonce, fee profile, model, registration, stake, calibration, reliability counters and an SDK tariff bound. `--probe-miners` checks up to three public HTTPS origins and reports each probe's outcome. |
+| `estimate` | One-turn session cost without a wallet: escrow from the official SDK's worst-case turn bound plus an illustrative opening fee. Each total is labeled `upper_bound`, `lower_bound` or `unknown`. Accepts `--model`, `--budget`, `--prompt-bytes` and `--max-tokens`. |
+| `preflight --address <SS58> --budget <FLOP>` | The same estimate, checked against the budget and the wallet's estimated spendable balance. Fee congestion is priced into the opening fee and never blocks by itself. |
+| `escrow` | Network-wide census of ComputeChannel escrow at one finalized block: locked funds, channels past a recovery deadline, their recovery call and the escrow each would release. Reads up to `--max-records` records (default 10,000, max 50,000) and states whether the census is complete. A partial census adds an extrapolation labeled as an estimate. |
+| `wallet <SS58>` | Finalized account, free and reserved balance and voucher asset balance, plus bounded channel hints. Channels past a recovery deadline are listed with their recovery call. |
+| `channel <id>` | Channel state (`Open`, `Settling`, `PendingAck` or `Closed`), escrow, deadlines and an illustrative fee for the matching recovery call. For a `Closed` channel it searches historical storage for the closing block and confirms the closing event there. Add `--at-block <height>` to name the block yourself, and `--address` to match the voucher recipient. |
 | `receipt`, `readiness`, `checkpoint` | Offline verification of a receipt signature, a saved miner readiness proof or a committee checkpoint. See [evidence inputs](docs/evidence.md). |
 | `diagnose --stdin` and `schema` | Offline error classification and the versioned agent report contract, including JSON Schema. |
 
@@ -53,6 +55,10 @@ Use the redacted report in a bug report. It keeps diagnostic codes, confidence, 
 
 - A catalog listing or capacity hint is an advertisement. A verified signature authenticates the signed terms. Offer admission assesses sampled RPC checks. An HTTPS health probe records reachability and TLS. A saved signed readiness proof speaks to its challenge, while current capacity and actual delivery require separate evidence.
 - A node’s finalized head, storage and event records are RPC observations. Optional peer agreement corroborates observations. Offline checkpoint quorum authenticates the checkpoint tuple only against the supplied trust anchor. Receipt signature checks cover the signed payload and supplied public key.
-- Preflight’s tariff uses a workload proxy. It excludes settlement and recovery fees, and it confers no reservation or authorization to spend. Treat unknown evidence as a reason to reconcile upstream inputs before acting.
+- Channel records stay in storage after they close. `CHANNEL_NOT_FOUND` therefore means the ID was never opened on this network or is not finalized yet. It does not mean settled. A `Closed` record is resolved to its outcome only when a matching closing event is found in the located block. Otherwise the report says the outcome is unresolved.
+- The closing-block search reads one storage value per step at historical block hashes, at most 40 steps within the per-connection read budget. It needs an RPC that serves historical state. A pruned node gives an unresolved outcome, never a guessed one.
+- Voucher campaign status comes from `Campaign.Campaign` at the finalized block: active, expired, closed or never enabled. `--light` decodes only the variant and reports it as likely.
+- The cost estimate prices one turn with the official SDK's worst-case bound (`worstCaseTurnGn` and the miner's catalog price). The bound covers the context window, so it is an upper bound for that turn. Catalog price rows expire after about two minutes. The SDK's tighter `estimateSession` needs the checkpoint's architecture file, which is not a public read, so it is not used. Estimates exclude settlement and recovery fees, and they confer no reservation or authorization to spend. Treat unknown evidence as a reason to reconcile upstream inputs before acting.
+- The escrow census reads `ComputeChannel.Channels` in storage key order. The keys are hashes of the channel IDs, so a partial scan is a uniform sample of the key space. Escrow counts as locked only in records that are not `Closed`. Closed records keep their opening escrow value after payout and are never summed. Recovery deadlines use the official SDK's rule: a call is valid once the finalized block is past the deadline.
 
 See the [comparison](docs/comparison.md), [architecture](docs/architecture.md), [compatibility matrix](docs/compatibility.md), [migration guide](docs/migration.md), [agent skill](SKILL.md) and [security policy](SECURITY.md). Released under the [MIT License](LICENSE).
