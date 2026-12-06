@@ -20,6 +20,7 @@ import { checkFaucet } from './checks/faucet.mjs';
 import { checkOffers } from './checks/offers.mjs';
 import { checkChannel } from './checks/channel.mjs';
 import { checkEscrow, CENSUS_DEFAULT_RECORDS, CENSUS_MAX_RECORDS } from './checks/escrow.mjs';
+import { FEE_HISTORY_MAX_HOURS } from './public-chain.mjs';
 import { checkWallet } from './checks/wallet.mjs';
 import { diagnoseErrorInput } from './checks/diagnose.mjs';
 import { renderHumanReport } from './render.mjs';
@@ -76,6 +77,7 @@ Command-specific options:
   --probe-miners               Perform bounded read-only GET /health probes on top safe miner endpoints
   --channel <0x...>            Channel ID to include in 'check'
   --max-records <n>            Channel records the escrow census reads (default: 10000, max: 50000)
+  --fee-history <hours>        network/check: sample the finalized fee multiplier over the last 1..168 hours
   --sdk-version <semver>       Evaluate a specific @flop-labs/sdk version in 'runtime'
   --check-dir <path>           Inspect package.json/node_modules/pyproject.toml in a directory
   --at-block <height>          channel/check: check this finalized block for the closing event
@@ -96,6 +98,7 @@ const VALUE_FLAGS = new Set([
   'network', 'output', 'timeout', 'fixture', 'rpc',
   'address', 'budget', 'model', 'prompt-bytes', 'max-tokens', 'indexer',
   'channel', 'sdk-version', 'check-dir', 'error', 'at-block', 'at-hash', 'evidence', 'trust', 'compare-rpc', 'max-records',
+  'fee-history',
 ]);
 
 export function parseArgs(argv) {
@@ -218,7 +221,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     return 2;
   }
 
-  let timeoutMs, promptBytes, maxTokens, maxRecords, atBlock = null, atHash = null;
+  let timeoutMs, promptBytes, maxTokens, maxRecords, atBlock = null, atHash = null, feeHistoryHours = null;
   // Validate locally. Fixture and diagnose modes do not perform DNS lookups.
   let address = flags.address ?? null;
   let channelId = flags.channel ?? null;
@@ -234,6 +237,10 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       throw new ValidationError('Unexpected positional argument');
     }
     if (flags.light && command !== 'network') throw new ValidationError('--light is available for network');
+    if (flags['fee-history'] !== undefined) {
+      if (!['network', 'check'].includes(command)) throw new ValidationError('--fee-history is available for network and check');
+      feeHistoryHours = parsePositiveInt(flags['fee-history'], 'fee-history', 1, FEE_HISTORY_MAX_HOURS);
+    }
     if (command === 'preflight' && (!address || flags.budget === undefined)) {
       throw new ValidationError('Preflight requires --address and --budget');
     }
@@ -366,7 +373,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
 
   let report;
   try {
-    const networkCheck = (options = {}) => checkNetwork({ provider, profile, now: fixtureNow, peers: flags.peers,
+    const networkCheck = (options = {}) => checkNetwork({ provider, profile, now: fixtureNow, peers: flags.peers, feeHistoryHours,
       ...(flags.indexers.length ? { indexers: flags.indexers } : {}), ...options });
     const offerCheck = (options = {}) => checkOffers({
       provider, profile, indexers: flags.indexers.length ? flags.indexers : null,

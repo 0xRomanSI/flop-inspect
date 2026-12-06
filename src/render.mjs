@@ -50,6 +50,9 @@ export function renderHumanReport(report, { color = true } = {}) {
   if (d.feeMultiplier) {
     summaryBits.push(`Fees: ${d.feeMultiplier.median}x (${d.feeMultiplier.min}x-${d.feeMultiplier.max}x)`);
   }
+  if (d.feeHistory) {
+    summaryBits.push(`Fee history (${d.feeHistory.hours} h, ${d.feeHistory.readable} samples): ${d.feeHistory.min}x-${d.feeHistory.max}x, median ${d.feeHistory.median}x`);
+  }
   if (d.feeQuote && !report.redacted) summaryBits.push(`Illustrative ${d.feeQuote.call} fee: ${d.feeQuote.flop} FLOP`);
   if (d.faucet && !report.redacted) {
     summaryBits.push(`Faucet: status=${d.faucet.status}, agentReady=${d.faucet.agentLaneReady}`);

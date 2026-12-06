@@ -7,7 +7,26 @@ import { CATALOG_MAX_BYTES } from '../net.mjs';
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
 
-export async function checkNetwork({ provider, profile, now = Date.now(), light = false, includeServices = true, indexers = profile.defaultIndexers, peers = [] }) {
+/** Summarize sampled fee rows. Returns null when no row carries a multiplier. */
+export function summarizeFeeHistory(history) {
+  const readable = history.rows.filter(row => row.multiplier !== null);
+  if (!readable.length) return null;
+  const sorted = readable.map(row => row.multiplier).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const iso = ms => ms === null || ms === undefined ? null : new Date(ms).toISOString();
+  const normal = [...readable].reverse().find(row => row.multiplier <= FEE_ELEVATED) ?? null;
+  const timed = readable.filter(row => row.timestampMs !== null);
+  return {
+    hours: history.hours, requested: history.requestedPoints, readable: readable.length,
+    from: iso(timed[0]?.timestampMs), to: iso(timed.at(-1)?.timestampMs),
+    min: formatMultiplier(sorted[0], 2), median: formatMultiplier(sorted[sorted.length >> 1], 2), max: formatMultiplier(sorted.at(-1), 2),
+    aboveHigh: readable.filter(row => row.multiplier > FEE_HIGH).length,
+    lastNormal: normal ? { block: normal.block.toString(), at: iso(normal.timestampMs) } : null,
+    samples: history.rows.map(row => ({ block: row.block.toString(), at: iso(row.timestampMs),
+      multiplier: row.multiplier === null ? null : formatMultiplier(row.multiplier, 2) })),
+  };
+}
+
+export async function checkNetwork({ provider, profile, now = Date.now(), light = false, includeServices = true, indexers = profile.defaultIndexers, peers = [], feeHistoryHours = null }) {
   const findings = [];
   const errors = [];
   const data = {};
@@ -241,6 +260,27 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     }
   } catch (error) {
     errors.push({ source: 'feeMultiplier', fatal: false, message: sanitizeText(error?.message, 160) });
+  }
+
+  if (feeHistoryHours !== null) {
+    try {
+      const history = await provider.getFeeHistory(feeHistoryHours);
+      const summary = history ? summarizeFeeHistory(history) : null;
+      if (summary) {
+        data.feeHistory = summary;
+        findings.push(finding({
+          code: 'FEE_HISTORY_SAMPLED', category: 'network', severity: 'info', confidence: 'confirmed', origin: null,
+          title: `Fee multiplier over the last ${feeHistoryHours} h`,
+          summary: `${summary.readable} of ${summary.requested} evenly spaced finalized samples were readable${summary.from ? ` (${summary.from} to ${summary.to})` : ''}. The multiplier ranged ${summary.min}x-${summary.max}x, median ${summary.median}x; ${summary.aboveHigh} sample(s) were above 2x. ${summary.lastNormal ? `Last sample at a normal level (at most 1.15x): block ${summary.lastNormal.block}${summary.lastNormal.at ? ` at ${summary.lastNormal.at}` : ''}.` : 'No sample in the window was at a normal level.'}`,
+          evidence: { readable: summary.readable, requested: summary.requested, min: summary.min, median: summary.median,
+            max: summary.max, aboveHigh: summary.aboveHigh, lastNormal: summary.lastNormal },
+        }));
+      } else {
+        errors.push({ source: 'feeHistory', fatal: false, message: 'No historical fee multiplier was readable (the RPC may not serve older state).' });
+      }
+    } catch {
+      errors.push({ source: 'feeHistory', fatal: false, message: 'The fee multiplier history could not be read.' });
+    }
   }
 
   if (!light) {

@@ -81,7 +81,8 @@ test('catalog, fixture listing and independently verified offers retain separate
 
 test('preflight uses separate budget, wallet preservation and quoted-fee gates', async () => {
   const provider = { getWalletState: async () => ({ spendable: 100n, free: 100n }),
-    getExistentialDeposit: async () => 10n };
+    getExistentialDeposit: async () => 10n,
+    getFeeQuote: async () => 0n };
   const offer = { estimatedEscrowRaw: '70', openFeeRaw: '15', tariffEstimateRaw: '60', tariff: { kind: 'envelope_bound' },
     admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified' };
   const run = (offers, budgetFlop = '0.000000000000000085') => assessPreflight({ provider, offers, budgetFlop, address: 'sample' });
@@ -92,7 +93,8 @@ test('preflight uses separate budget, wallet preservation and quoted-fee gates',
 });
 
 test('fee congestion never blocks preflight; only untrustworthy chain state does', async () => {
-  const provider = { getWalletState: async () => ({ spendable: 100n, free: 100n }), getExistentialDeposit: async () => 10n };
+  const provider = { getWalletState: async () => ({ spendable: 100n, free: 100n }), getExistentialDeposit: async () => 10n,
+    getFeeQuote: async () => 0n };
   const offer = { estimatedEscrowRaw: '70', openFeeRaw: '15', tariff: { kind: 'envelope_bound' },
     admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified' };
   const congested = [{ code: 'FEE_CONGESTION_HIGH', severity: 'fail' }];

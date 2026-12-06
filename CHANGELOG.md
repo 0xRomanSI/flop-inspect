@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 · 2026-12-06
+
+A recovery-aware preflight for congested networks. Under runtime 1014047 the fee multiplier has stayed between roughly 70x and 740x since 2026-12-04, and agents have opened channels they could not recover (flop-labs/network#2930, #2954). v0.5.0's `preflight` reported such a wallet as affordable. See the [migration guide](docs/migration.md#from-v050-to-v060).
+
+- `preflight` quotes both recovery calls (`computeChannel.timeout` and `expireForceOpen`) at the finalized block and requires the wallet to cover the scenario total plus the larger quote. A candidate that fails only this check is rejected for `recovery`; if all are, the run blocks with `wallet_cannot_fund_recovery_for_any_candidate`. If no recovery call can be quoted, a wallet-mode candidate stays unresolved instead of qualifying. The quote uses the current fee multiplier; recovery is possible only after the channel's deadline, when fees can be higher, so it is not an upper bound. Each candidate reports `worstCaseRaw` and `walletCanRecover`. The budget still compares the opening total, and `excludes` still lists `recovery_fees` because the scenario totals never contain them.
+- New `PREFLIGHT_FEE_DOMINATED` warning and per-candidate `escrowShareOfTotal`: the share of the modeled one-turn cost that is escrow. Fees earn no vouchers.
+- `PREFLIGHT_FEES_CONGESTED` states the current recovery quote and that miners also pay higher fees to register evidence and settle.
+- New `--fee-history <hours>` for `network` and `check`: 13 evenly spaced finalized samples of `TransactionPayment.NextFeeMultiplier` over 1–168 hours, with `FEE_HISTORY_SAMPLED` reporting range, median, samples above 2x and the last sample at a normal level. Rows the RPC cannot serve (pruned state) stay in the report without a value; on a pruning node the block time is estimated from a nearer block.
+
+Live checks on 2026-12-06. At block 911326 (multiplier ~399x) the lowest opening total was 3.58 FLOP and the `timeout` quote 5.08 FLOP: v0.5.0 reported any wallet that covered the opening total as `PREFLIGHT_ESTIMATED_AFFORDABLE`, while v0.6.0 requires the opening total plus the recovery quote, about 8.66 FLOP. 0.0039% of the modeled cost was escrow. A 72-hour history read 3.50x–451.44x and a 6-hour history at block 912933 read 199.36x–808.26x, with no sample at a normal level. An estimate at the same time quoted `timeout` at 12.02 FLOP and `expireForceOpen` at 4.33 FLOP.
+
 ## 0.5.0 · 2026-12-05
 
 An evidence-first reliability release. It corrects the nine findings of an independent review of v0.4.1 (four high, five medium). Where a feature's guarantee did not hold, it is removed rather than repaired. Reports carry `dataContract: 2`. Several machine-readable fields change; see the [migration guide](docs/migration.md#from-v04x-to-v050).

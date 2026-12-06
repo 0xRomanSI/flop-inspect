@@ -13,6 +13,7 @@ const metrics = {
   chain: ['finalizedNumber', 'bestNumber', 'finalityLagBlocks', 'specVersion', 'transactionVersion'],
   feeMultiplier: ['sampleCount', 'requestedSamples', 'min', 'max', 'median', 'medianRaw'],
   feeQuote: ['raw', 'flop', 'illustrative'],
+  feeHistory: ['hours', 'requested', 'readable', 'min', 'median', 'max', 'aboveHigh'],
   faucet: ['agentLaneReady', 'signerMatches'],
   offersSummary: ['totalOffers', 'rejected', 'withinBudget', 'failedPages', 'partial', 'pagesRequested', 'pageBudget',
     'signaturesVerified', 'passesSampledChainChecks', 'conflictingNonces', 'pagesRead', 'rowsScanned', 'tariffKnown', 'scanComplete',

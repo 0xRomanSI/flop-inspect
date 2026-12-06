@@ -1,5 +1,22 @@
 # Migration guide
 
+## From v0.5.0 to v0.6.0
+
+v0.6.0 makes `preflight` recovery-aware. The envelope, `dataContract: 2`, command names and exit codes stay the same, and all v0.5.0 fields keep their meaning. New fields are additive.
+
+| Area | Change |
+| --- | --- |
+| `preflight` status | A wallet-mode candidate whose scenario total plus the larger recovery quote exceeds the wallet is now rejected with `rejectedBy: ['recovery']`. When every candidate is rejected, the run is `blocked` (exit 1) with block reason `wallet_cannot_fund_recovery_for_any_candidate`. v0.5.0 reported such a wallet as `scenario_within_wallet` (exit 0). The budget comparison is unchanged. |
+| `data.preflight.rejections` | Gains the key `recovery`. |
+| `data.preflight.candidates[]` | New: `escrowShareOfTotal`, `recoveryFeeRaw`, `recoveryFeeKind`, `worstCaseRaw`, `worstCaseFlop`, `worstCaseBasis`, `walletCanRecover`. |
+| `data.preflight` | New: `cheapestWorstCaseRaw`, `recoveryFee` (`raw`, `call`, `quoted`, `kind`, `basis`, `includedInWalletCheck`). `excludes` is unchanged: it describes the scenario totals, which never contain recovery fees. |
+| Findings | New `PREFLIGHT_FEE_DOMINATED` (warn) and `FEE_HISTORY_SAMPLED` (info). |
+| `network`, `check` | New option `--fee-history <hours>` and `data.feeHistory`. The redacted projection keeps its aggregates only. |
+
+When no recovery fee can be quoted (an older runtime without the call-info API, or a failed read), nothing is rejected for recovery, but a wallet-mode candidate stays `unresolved` rather than `qualified`, so the run is `inconclusive` instead of `scenario_within_wallet`. On such a runtime the opening fee cannot be quoted either, so v0.5.0 was already inconclusive there. Estimate mode is unaffected.
+
+The recovery quote (`recoveryFee.basis: current_fee_multiplier`) is taken at the finalized block. Recovery is possible only after the channel's deadline, and the fee then can be higher, so a wallet that passes with little margin can still fall short.
+
 ## From v0.4.x to v0.5.0
 
 v0.5.0 is a reliability release. It removes functionality whose guarantees did not hold and relabels values whose meaning was broader than their evidence. The report envelope stays `flop-inspect/v1`, command names, flags and exit codes are unchanged, and every existing finding code still exists except where noted. Several machine-readable fields change meaning, so v0.5.0 reports carry a new top-level `dataContract: 2`. Treat a report without `dataContract` as the v0.4.x contract.

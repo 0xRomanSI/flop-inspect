@@ -79,6 +79,59 @@ export async function readPublicFees(rpc, finalizedNumber, finalizedHash) {
     median: sorted[sorted.length >> 1] ?? null, max: sorted.at(-1) ?? null };
 }
 
+export const FEE_HISTORY_MAX_HOURS = 168;
+const FEE_HISTORY_POINTS = 13;
+
+/**
+ * Sample the finalized fee multiplier at evenly spaced blocks over roughly the last `hours`. The block
+ * spacing is estimated from two timestamps; each row then carries its own block timestamp, so the
+ * covered window is reported as observed. Pruned historical state yields rows without a multiplier.
+ */
+export async function readFeeHistory(rpc, finalizedNumber, finalizedHash, { hours, points = FEE_HISTORY_POINTS }) {
+  const timestampAt = async hash => fromScale(await rpc.send('state_getStorage', [STORAGE.timestamp, hash]), 8);
+  const headTs = await timestampAt(finalizedHash);
+  // Estimate block spacing 1000 blocks back, or 100 on a pruning node that no longer serves that state
+  // (the default keeps 256 blocks), so older rows can still be reported without a value.
+  let msPerBlock = null;
+  for (const distance of [1000n, 100n]) {
+    const probeHeight = finalizedNumber > distance ? finalizedNumber - distance : 0n;
+    if (probeHeight === finalizedNumber) break;
+    try {
+      const probeHash = await rpc.send('chain_getBlockHash', [Number(probeHeight)]);
+      if (!HEX32.test(probeHash)) continue;
+      const probeTs = await timestampAt(probeHash);
+      if (headTs === null || probeTs === null || headTs <= probeTs) continue;
+      msPerBlock = Number(headTs - probeTs) / Number(finalizedNumber - probeHeight);
+      break;
+    } catch {
+      // Try the nearer probe.
+    }
+  }
+  if (msPerBlock === null) throw invalid();
+  const span = BigInt(Math.max(1, Math.round((hours * 3_600_000) / msPerBlock)));
+  const start = finalizedNumber > span ? finalizedNumber - span : 0n;
+  const step = (finalizedNumber - start) / BigInt(points - 1) || 1n;
+  const heights = [...new Set(Array.from({ length: points }, (_, index) =>
+    index === points - 1 ? finalizedNumber : start + step * BigInt(index)).filter(height => height <= finalizedNumber))];
+  const rows = [];
+  for (let offset = 0; offset < heights.length; offset += 5) {
+    rows.push(...await Promise.all(heights.slice(offset, offset + 5).map(async height => {
+      try {
+        const hash = height === finalizedNumber ? finalizedHash : await rpc.send('chain_getBlockHash', [Number(height)]);
+        if (!HEX32.test(hash)) return { block: height, timestampMs: null, multiplier: null };
+        const [multiplier, ts] = await Promise.all([
+          rpc.send('state_getStorage', [STORAGE.feeMultiplier, hash]).then(value => fromScale(value, 16)),
+          timestampAt(hash),
+        ]);
+        return { block: height, timestampMs: ts !== null && ts <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(ts) : null, multiplier };
+      } catch {
+        return { block: height, timestampMs: null, multiplier: null };
+      }
+    })));
+  }
+  return { hours, requestedPoints: heights.length, msPerBlockEstimate: Math.round(msPerBlock), rows };
+}
+
 export async function comparePublicFinality(primaryRpc, peerRpc, primary, profile) {
   const peer = await readPublicSnapshot(peerRpc, profile);
   if (peer.genesisMismatch) return { status: 'genesis_mismatch', authenticatedFinality: false };

@@ -6,7 +6,7 @@ import { blake2AsU8a, checkAddress, cryptoWaitReady, decodeAddress } from '@polk
 import { GATES } from './channel-classify.mjs';
 import { safeFetchJson, TransportReadError } from './net.mjs';
 import { openRpc } from './rpc.mjs';
-import { readPublicSnapshot, readPublicFees, comparePublicFinality } from './public-chain.mjs';
+import { readPublicSnapshot, readPublicFees, readFeeHistory, comparePublicFinality } from './public-chain.mjs';
 
 const TWO_128 = 1n << 128n;
 
@@ -777,6 +777,11 @@ export function createLiveProvider({
       });
       return feeCache;
     },
+    async getFeeHistory(hours) {
+      const snap = await this.getSnapshot();
+      if (snap.genesisMismatch) return null;
+      return readFeeHistory(await ensureRpc(), snap.finalizedNumber, snap.finalizedHash, { hours });
+    },
     async getFeeQuote(kind, channelId, openCall = null) {
       const snap = await this.getDeepSnapshot();
       const { api } = await ensureApi();
@@ -1013,6 +1018,13 @@ export function createFixtureProvider(fixture, { profile } = {}) {
     },
     async getExistentialDeposit() {
       return chain.existentialDepositRaw == null ? null : BigInt(chain.existentialDepositRaw);
+    },
+    async getFeeHistory(hours) {
+      const history = fixture.feeHistory;
+      if (!history) return null;
+      return { hours, requestedPoints: history.rows.length, msPerBlockEstimate: history.msPerBlockEstimate ?? null,
+        rows: history.rows.map(row => ({ block: BigInt(row.block), timestampMs: row.timestampMs ?? null,
+          multiplier: row.multiplier == null ? null : BigInt(row.multiplier) })) };
     },
     async getFeeQuote(kind) {
       return fixture.feeQuoteRaw?.[kind] == null ? null : BigInt(fixture.feeQuoteRaw[kind]);
