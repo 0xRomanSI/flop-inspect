@@ -1,6 +1,6 @@
 {
   "name": "flop-inspect",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "Independent, read-only diagnostics and on-chain forensics for the FLOP Network",
   "license": "MIT",
@@ -24,7 +24,7 @@
     "test:package": "node scripts/package-smoke.mjs"
   },
   "dependencies": {
-    "@flop-labs/sdk": "0.15.0",
+    "@flop-labs/sdk": "0.16.0",
     "@polkadot/api": "17.0.1",
     "@polkadot/types": "17.0.1",
     "@polkadot/util": "14.0.3",

@@ -6,6 +6,14 @@ import { CATALOG_MAX_BYTES } from '../net.mjs';
 
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
+// @flop-labs/sdk 0.16.0 and CLI 0.11.1 refuse to open a session above these multipliers unless the caller
+// overrides maxFeeMultiplierRaw: 50x from runtime 1014049 (whose multiplier is capped at 100x), 5,000x on
+// older runtimes, whose multiplier has no cap (compute-channel/fee-guard.js).
+const SDK_FEE_CAP_SPEC_VERSION = 1_014_049;
+export function sdkDefaultOpenCeiling(specVersion) {
+  if (!Number.isSafeInteger(specVersion)) return null;
+  return specVersion < SDK_FEE_CAP_SPEC_VERSION ? PLANCK * 5000n : PLANCK * 50n;
+}
 
 /** Summarize sampled fee rows. Returns null when no row carries a multiplier. */
 export function summarizeFeeHistory(history) {
@@ -81,12 +89,16 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
       confidence: failure.confidence,
       title: 'RPC endpoint unreachable',
       summary: `Could not connect or read finalized state from ${endpoint}: ${sanitizeText(error?.message, 160)}${
-        failure.origin === 'unknown' ? ' The cause may be the local resolver, a network policy or the endpoint.' : ''}`,
-      evidence: { rpc: endpoint, rpcOverridden: Boolean(provider.rpcOverridden), errorCode: failure.code },
+        failure.origin === 'unknown' ? ' The cause may be the local resolver, a network policy or the endpoint.' : ''}${
+        failure.code === 'RPC_RATE_LIMITED' ? ' The endpoint is reachable but limits this client address; a shared VPN or NAT exit can reach the limit on its own.' : ''}`,
+      evidence: { rpc: endpoint, rpcOverridden: Boolean(provider.rpcOverridden), errorCode: failure.code,
+        ...(failure.code === 'RPC_RATE_LIMITED' ? { httpStatus: 429, retryAfterSeconds: error?.retryAfterSeconds ?? null } : {}) },
       recommendations: [
-        provider.rpcOverridden
-          ? 'Check the --rpc URL, then retry with --timeout 30000.'
-          : 'Retry with --timeout 30000 and check local DNS, VPN or firewall rules before assuming an outage.',
+        failure.code === 'RPC_RATE_LIMITED'
+          ? `Wait ${error?.retryAfterSeconds ? `at least ${error.retryAfterSeconds} s` : 'a few minutes'} before the next read and avoid parallel runs from the same address.`
+          : provider.rpcOverridden
+            ? 'Check the --rpc URL, then retry with --timeout 30000.'
+            : 'Retry with --timeout 30000 and check local DNS, VPN or firewall rules before assuming an outage.',
         'Do not submit new transactions while finalized chain state cannot be read.',
       ],
     }));
@@ -214,6 +226,26 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         max: maxStr,
         medianRaw: fee.median.toString(),
       };
+      const sdkCeiling = sdkDefaultOpenCeiling(snapshot.specVersion);
+      if (sdkCeiling !== null) {
+        data.feeMultiplier.sdkDefaultOpenCeiling = formatMultiplier(sdkCeiling, 0);
+        if (fee.median > sdkCeiling) {
+          findings.push(finding({
+            code: 'FEE_ABOVE_SDK_OPEN_CEILING',
+            category: 'network',
+            severity: 'warn',
+            confidence: 'confirmed',
+            origin: 'upstream',
+            title: 'Default SDK and CLI session opens are refused at this fee level',
+            summary: `Median nextFeeMultiplier ${medianStr}x is above the ${formatMultiplier(sdkCeiling, 0)}x default ceiling that @flop-labs/sdk 0.16.0 and @flop-labs/cli 0.11.1 apply on runtime ${snapshot.specVersion}. They refuse to open a new session before anything is submitted unless the caller overrides maxFeeMultiplierRaw.`,
+            evidence: { ...data.feeMultiplier, specVersion: snapshot.specVersion },
+            recommendations: [
+              'Wait for the multiplier to fall instead of raising the ceiling: recovering a failed session costs more at this level.',
+              'Track the trend with `flop-inspect network --fee-history 6`.',
+            ],
+          }));
+        }
+      }
       if (fee.median > FEE_HIGH) {
         findings.push(finding({
           code: 'FEE_CONGESTION_HIGH',

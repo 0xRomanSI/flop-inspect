@@ -49,6 +49,7 @@ export function transportFailure(error, { userSupplied = false } = {}) {
     return { code, origin: 'local_implementation', confidence: 'confirmed' };
   }
   if (code === 'RPC_READ_REJECTED') return { code, origin: 'upstream', confidence: 'likely' };
+  if (code === 'RPC_RATE_LIMITED') return { code, origin: 'upstream', confidence: 'confirmed' };
   return { code, origin: 'unknown', confidence: 'likely' };
 }
 

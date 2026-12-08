@@ -87,3 +87,22 @@ test('openRpc reports a failed connection and rejects non-WSS or private endpoin
   await assert.rejects(openRpc('wss://rpc.example/', { lookup: async () => [{ address: '10.0.0.1', family: 4 }],
     webSocket: Socket }), { code: 'UNSAFE_URL' });
 });
+
+test('openRpc reports an HTTP 429 upgrade refusal as a rate limit, other statuses as unavailable', async () => {
+  const refusing = (status, headers = {}) => class extends EventEmitter {
+    constructor() {
+      super();
+      setImmediate(() => {
+        const response = Object.assign(new EventEmitter(), { statusCode: status, headers, resume() {} });
+        this.emit('unexpected-response', { destroy() {} }, response);
+      });
+    }
+    terminate() { this.emit('close'); }
+  };
+  await assert.rejects(openRpc('wss://rpc.example/', { lookup, webSocket: refusing(429, { 'retry-after': '30' }) }),
+    { code: 'RPC_RATE_LIMITED', httpStatus: 429, retryAfterSeconds: 30 });
+  await assert.rejects(openRpc('wss://rpc.example/', { lookup, webSocket: refusing(429) }),
+    { code: 'RPC_RATE_LIMITED', retryAfterSeconds: null });
+  await assert.rejects(openRpc('wss://rpc.example/', { lookup, webSocket: refusing(503) }),
+    { code: 'RPC_UNAVAILABLE', httpStatus: 503 });
+});

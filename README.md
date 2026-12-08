@@ -6,18 +6,18 @@ Independent, read-only diagnostics and on-chain forensics for the FLOP Network. 
 
 ## Install
 
-Download `flop-inspect-0.6.0.tgz` and `SHA256SUMS` from the [v0.6.0 release](https://github.com/0xRomanSI/flop-inspect/releases/tag/v0.6.0). Compare the archive’s SHA-256 with the checksum before installing. Run `shasum -a 256 flop-inspect-0.6.0.tgz` on macOS, `sha256sum -c SHA256SUMS` on Linux or `Get-FileHash flop-inspect-0.6.0.tgz -Algorithm SHA256` in PowerShell.
+Download `flop-inspect-0.6.1.tgz` and `SHA256SUMS` from the [v0.6.1 release](https://github.com/0xRomanSI/flop-inspect/releases/tag/v0.6.1). Compare the archive’s SHA-256 with the checksum before installing. Run `shasum -a 256 flop-inspect-0.6.1.tgz` on macOS, `sha256sum -c SHA256SUMS` on Linux or `Get-FileHash flop-inspect-0.6.1.tgz -Algorithm SHA256` in PowerShell.
 
 For a reproducible installation, unpack the tarball and install the shipped `npm-shrinkwrap.json` with `npm ci`. The installed tree then equals the locked tree exactly:
 
 ```sh
-mkdir flop-inspect && tar -xzf flop-inspect-0.6.0.tgz -C flop-inspect --strip-components=1
+mkdir flop-inspect && tar -xzf flop-inspect-0.6.1.tgz -C flop-inspect --strip-components=1
 cd flop-inspect && npm ci --omit=dev --ignore-scripts
 node bin/flop-inspect.mjs --version
 node bin/flop-inspect.mjs check --network testnet --output agent
 ```
 
-For convenience, `npm install -g --ignore-scripts ./flop-inspect-0.6.0.tgz` installs the `flop-inspect` command, or omit `-g` and run `npx --no-install flop-inspect` for a project-local installation. npm does not apply a package's shrinkwrap exactly when it installs the tarball as a dependency or globally. It resolves transitive version ranges itself, so the tree can differ from the locked one. FLOP Inspect pins the dependency where this mattered (`@polkadot/types`, see the [changelog](CHANGELOG.md)). From a source checkout, run `npm ci --ignore-scripts` and `node bin/flop-inspect.mjs`.
+For convenience, `npm install -g --ignore-scripts ./flop-inspect-0.6.1.tgz` installs the `flop-inspect` command, or omit `-g` and run `npx --no-install flop-inspect` for a project-local installation. npm does not apply a package's shrinkwrap exactly when it installs the tarball as a dependency or globally. It resolves transitive version ranges itself, so the tree can differ from the locked one. FLOP Inspect pins the dependency where this mattered (`@polkadot/types`, see the [changelog](CHANGELOG.md)). From a source checkout, run `npm ci --ignore-scripts` and `node bin/flop-inspect.mjs`.
 
 ## Commands
 

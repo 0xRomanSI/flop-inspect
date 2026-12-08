@@ -28,6 +28,22 @@ export async function openRpc(rpcUrl, options = {}) {
   const pending = new Map();
   let id = 0;
   const unavailable = () => new TransportReadError('Public RPC connection failed or closed', 'RPC_UNAVAILABLE');
+  // A refused WebSocket upgrade carries an HTTP status. 429 is the edge's rate limit, which a shared VPN or
+  // NAT exit can reach without any local fault, so it is reported as such instead of as unreachable.
+  let refusal = null;
+  socket.on('unexpected-response', (request, response) => {
+    const status = Number(response?.statusCode);
+    const retry = Number.parseInt(String(response?.headers?.['retry-after'] ?? ''), 10);
+    refusal = status === 429
+      ? Object.assign(new TransportReadError('Public RPC refused the connection: HTTP 429 rate limit', 'RPC_RATE_LIMITED'),
+        { httpStatus: 429, retryAfterSeconds: Number.isSafeInteger(retry) && retry >= 0 ? Math.min(retry, 86_400) : null })
+      : Object.assign(new TransportReadError(
+        `Public RPC refused the WebSocket upgrade${Number.isSafeInteger(status) ? ` with HTTP ${status}` : ''}`, 'RPC_UNAVAILABLE'),
+      { httpStatus: Number.isSafeInteger(status) ? status : null });
+    response?.resume?.();
+    request?.destroy?.();
+    socket.terminate();
+  });
   socket.on('error', () => {});
   socket.on('close', () => {
     for (const job of pending.values()) job.finish(unavailable());
@@ -58,8 +74,8 @@ export async function openRpc(rpcUrl, options = {}) {
   });
   await new Promise((resolve, reject) => {
     socket.once('open', resolve);
-    socket.once('error', () => reject(unavailable()));
-    socket.once('close', () => reject(unavailable()));
+    socket.once('error', () => reject(refusal ?? unavailable()));
+    socket.once('close', () => reject(refusal ?? unavailable()));
   });
 
   const send = (method, params = []) => {

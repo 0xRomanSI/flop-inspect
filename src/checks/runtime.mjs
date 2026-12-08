@@ -6,7 +6,7 @@ import { finding, transportFailure } from '../model.mjs';
 import { sanitizeText } from '../format.mjs';
 
 // The bundled SDK is pinned exactly in package.json and npm-shrinkwrap.json; keep this in step.
-const SDK_VERSION = '0.15.0';
+const SDK_VERSION = '0.16.0';
 
 function isSupportedByPackage(pkg, specVersion, txVersion) {
   if (pkg.transactionVersion !== undefined && pkg.transactionVersion !== txVersion) {
@@ -110,9 +110,9 @@ export async function checkRuntime({ provider, profile, sdkVersion = null, check
   const packages = [
     { name: '@flop-labs/sdk', version: SDK_VERSION, ...qualified, basis: 'bundled_sdk_export',
       notes: 'SUPPORTED_SPEC_VERSIONS exported by the bundled SDK.' },
-    { name: '@flop-labs/cli', version: '0.11.0', ...qualified, basis: 'dependency_range_assumption',
-      notes: `Declares @flop-labs/sdk ^0.15.0, so its list depends on the SDK resolved at install time. Assessed with the bundled SDK ${SDK_VERSION} list; inspect an installation with --check-dir.` },
-    { name: 'flop-sdk', version: '0.6.0', ...qualified, basis: 'published_wheel_allowlist',
+    { name: '@flop-labs/cli', version: '0.11.1', ...qualified, basis: 'dependency_range_assumption',
+      notes: `Declares @flop-labs/sdk ^0.16.0, so its list depends on the SDK resolved at install time. Assessed with the bundled SDK ${SDK_VERSION} list; inspect an installation with --check-dir.` },
+    { name: 'flop-sdk', version: '0.7.1', ...qualified, basis: 'published_wheel_allowlist',
       notes: `The published Python wheel carried the same allowlist as SDK ${SDK_VERSION} at release verification.` },
     ...(profile.sdkCompatibility?.packages ?? []),
   ];

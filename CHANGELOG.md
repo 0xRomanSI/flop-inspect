@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 · 2026-12-08
+
+A compatibility release for Testnet and Devnet runtime `1014049`, live since block 1024892 on Testnet (2026-12-07 16:27 UTC). With v0.6.0, `runtime` and `check` report the runtime as unsupported, because the bundled SDK 0.15.0 does not list it. See the [migration guide](docs/migration.md#from-v060-to-v061).
+
+- Bundles `@flop-labs/sdk` 0.16.0, which admits `1014049` and keeps `1014048` excluded. The compatibility matrix assesses `@flop-labs/cli` 0.11.1 and `flop-sdk` 0.7.1, and keeps SDK 0.15.0 and 0.15.1, CLI 0.11.0 and `flop-sdk` 0.6.0 as release records for `1014047`.
+- Runtime `1014049` changes no layout FLOP Inspect reads. A recursive type comparison of the finalized metadata at blocks 1024891 (`1014047`) and 1024892 (`1014049`) found `System.Account`, `Balances`, `Assets`, `TransactionPayment`, `ComputeChannel`, `Campaign`, `RetainedMint` and `MeteringVerifier` identical, as well as the transaction version, address, signature and signed extensions. The additions are `ModelRegistry` weight-segment calls 35–37, their events and storage, `Validators.ActiveStakes` and `DaRegistry.CustodyGeneration`. Deadline rules are unchanged: the SDK's warm-pool and refund code is identical to 0.15.0.
+- New `FEE_ABOVE_SDK_OPEN_CEILING` (warn) in `network` and `check`. SDK 0.16.0 and CLI 0.11.1 refuse to open a session above a 50x fee multiplier from runtime `1014049`, whose multiplier is capped at 100x, and above 5,000x on older runtimes. `data.feeMultiplier.sdkDefaultOpenCeiling` reports the ceiling for the finalized runtime.
+- `diagnose` classifies the new pre-submit refusals of SDK 0.16.0: `FEE_MULTIPLIER_CEILING_REFUSED` (the fee multiplier exceeded the caller ceiling, nothing was opened), `MINER_SIGNED_UNREADY` (`AuthenticatedMinerUnreadyError`, the miner signed that it is not ready) and `CHAT_TURN_V2_REQUIRED` (a Qwen3.8 hybrid model accepts only `flop.chat-turn.v2` turns).
+- A WebSocket upgrade refused with HTTP 429 is reported as the RPC's rate limit (`errorCode: RPC_RATE_LIMITED`, origin `upstream`, with `retryAfterSeconds` when the edge sends it) instead of a possible local DNS, VPN or firewall fault. A shared VPN or NAT exit can reach the limit on its own. Other refused upgrades name their HTTP status. The finding code stays `RPC_UNAVAILABLE`, so `preflight` still blocks.
+
+Live checks on 2026-12-08 with `npm run test:live` passed on Testnet and Devnet at runtime `1014049`, including the closing-block search for the reference settlement at block 757492 from runtime `1014047`.
+
 ## 0.6.0 · 2026-12-06
 
 A recovery-aware preflight for congested networks. Under runtime 1014047 the fee multiplier has stayed between roughly 70x and 740x since 2026-12-04, and agents have opened channels they could not recover (flop-labs/network#2930, #2954). v0.5.0's `preflight` reported such a wallet as affordable. See the [migration guide](docs/migration.md#from-v050-to-v060).

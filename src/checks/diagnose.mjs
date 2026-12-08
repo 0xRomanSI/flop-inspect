@@ -248,6 +248,26 @@ export function diagnoseErrorInput(rawInput) {
       'SDK reported an incompatible runtime', 'The loaded release rejected the active runtime version.',
       ['Compare the installed release and exact runtime allowlist with flop-inspect runtime --check-dir.']);
   }
+  const ceiling = /fee multiplier ([0-9]{1,9}(?:\.[0-9]{1,18})?)x exceeds ceiling ([0-9]{1,9}(?:\.[0-9]{1,18})?)x/i.exec(text);
+  if (ceiling || /\b(?:FEE_MULTIPLIER_EXCEEDED|FeeMultiplierExceededError)\b/.test(text)) {
+    add('FEE_MULTIPLIER_CEILING_REFUSED', 'network', 'configuration', 'warn', 'confirmed',
+      'The client refused to open a session above its fee ceiling',
+      `${ceiling ? `The chain fee multiplier ${ceiling[1]}x exceeded the caller ceiling ${ceiling[2]}x. ` : ''}SDK 0.16.0 and CLI 0.11.1 check this before anything is submitted (default 50x from runtime 1014049, 5,000x on older runtimes), so nothing was opened or paid.`,
+      ['Wait for fees to fall and check `flop-inspect network --fee-history 6`. A higher ceiling also raises what a failed session costs to recover.'],
+      ceiling ? { multiplier: ceiling[1], ceiling: ceiling[2] } : {});
+  }
+  if (/\bAuthenticatedMinerUnreadyError\b|miner has no valid ready info proof/i.test(text)) {
+    add('MINER_SIGNED_UNREADY', 'offers', 'upstream', 'warn', 'confirmed',
+      'The miner signed a statement that it is not ready',
+      'SDK 0.16.0 verified a fresh signed readiness response from the pinned miner that says it cannot serve this model now. The refusal comes before funding.',
+      ['Choose another miner or retry this one later. Compare candidates with `flop-inspect offers --probe-miners`.']);
+  }
+  if (/requires a flop\.chat-turn\.v2 chat turn|accepts text messages without the developer role only/i.test(text)) {
+    add('CHAT_TURN_V2_REQUIRED', 'channel', 'configuration', 'warn', 'confirmed',
+      'The model accepts only structured v2 chat turns',
+      'The model has a finalized hybrid profile (Qwen3.8). SDK 0.16.0 refused the request before anything was submitted, because such a miner refuses a v1 turn after the channel is paid for.',
+      ['Send plain text messages without the developer role, or let SDK 0.16.0 choose the v2 wire. Do not force an explicit v1 chat for this model.']);
+  }
   if (/timeout not yet due/i.test(text)) {
     add('RECOVERY_TIMEOUT_NOT_DUE', 'channel', 'configuration', 'warn', 'confirmed',
       'Timeout recovery was attempted before eligibility', 'The channel timeout requires a block beyond the open deadline.',

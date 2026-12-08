@@ -1,5 +1,17 @@
 # Migration guide
 
+## From v0.6.0 to v0.6.1
+
+v0.6.1 adds support for runtime `1014049`. The envelope, `dataContract: 2`, command names, flags and exit codes are unchanged, and new fields are additive.
+
+| Area | Change |
+| --- | --- |
+| `runtime`, `check` | On runtime `1014049` the bundled SDK row (`basis: bundled_sdk_export`, now `0.16.0`) is supported and `RUNTIME_SDK_COMPATIBLE` is reported. v0.6.0 reported the runtime as unsupported. The CLI row is `0.11.1`, the Python row `0.7.1`. |
+| `data.compatibilityMatrix` | New release records: SDK `0.15.1` and `0.15.0`, CLI `0.11.0`, `flop-sdk` `0.6.0`. |
+| `data.feeMultiplier` | New `sdkDefaultOpenCeiling` (`"50"` from runtime `1014049`, `"5000"` before it). |
+| Findings | New `FEE_ABOVE_SDK_OPEN_CEILING` (warn) and, in `diagnose`, `FEE_MULTIPLIER_CEILING_REFUSED`, `MINER_SIGNED_UNREADY` and `CHAT_TURN_V2_REQUIRED` (warn). |
+| `RPC_UNAVAILABLE` | `evidence.errorCode` can be `RPC_RATE_LIMITED`, with `httpStatus: 429` and `retryAfterSeconds`, and the origin is then `upstream`. |
+
 ## From v0.5.0 to v0.6.0
 
 v0.6.0 makes `preflight` recovery-aware. The envelope, `dataContract: 2`, command names and exit codes stay the same, and all v0.5.0 fields keep their meaning. New fields are additive.
