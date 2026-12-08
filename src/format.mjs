@@ -39,16 +39,29 @@ export function sanitizeText(value, maxLen = 240) {
   return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
 }
 
-/** Recursively sort object keys and encode BigInts as strings for deterministic output. */
-export function canonicalize(value) {
+/** Report nesting and size limits for canonical output; reports built from known fields stay far below them. */
+export const CANONICAL_MAX_DEPTH = 32;
+export const CANONICAL_MAX_NODES = 200_000;
+export const TRUNCATED_MARKER = '[truncated: report structure limit]';
+
+/**
+ * Recursively sort object keys and encode BigInts as strings for deterministic output. Nesting beyond
+ * CANONICAL_MAX_DEPTH and nodes beyond CANONICAL_MAX_NODES are replaced by a fixed marker, so a
+ * malformed external value can neither exhaust the stack nor suppress the report.
+ */
+export function canonicalize(value, depth = 0, budget = { nodes: 0 }) {
+  if (++budget.nodes > CANONICAL_MAX_NODES) return TRUNCATED_MARKER;
   if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'function' || typeof value === 'symbol') return null;
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(canonicalize);
+  if (depth >= CANONICAL_MAX_DEPTH) return TRUNCATED_MARKER;
+  if (Array.isArray(value)) return value.map(item => canonicalize(item === undefined ? null : item, depth + 1, budget));
   const out = Object.create(null);
   for (const key of Object.keys(value).sort()) {
     const item = value[key];
     if (item !== undefined) {
-      out[key] = canonicalize(item);
+      out[key] = canonicalize(item, depth + 1, budget);
     }
   }
   return out;

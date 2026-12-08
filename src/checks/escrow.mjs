@@ -11,7 +11,8 @@
 
 import { finding, transportFailure } from '../model.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
-import { BUCKETS, CLASSES, DEADLINE_MET_BUCKETS, DEADLINE_RULES, GATES, classifyChannel } from '../channel-classify.mjs';
+import { BUCKETS, CLASSES, DEADLINE_MET_BUCKETS, DEADLINE_RULES, GATES, classifyChannel, classifyQualified } from '../channel-classify.mjs';
+import { describeGate, qualifyRuntimeWithSdk } from '../runtime-gate.mjs';
 
 export const CENSUS_DEFAULT_RECORDS = 10_000;
 export const CENSUS_MAX_RECORDS = 50_000;
@@ -25,7 +26,7 @@ export function classifyRecord(row, B, gatesById) {
 const flop = value => formatFlop(value, 6);
 const BLOCK_ERRORS = ['BLOCK_NOT_FINALIZED', 'BLOCK_UNKNOWN', 'BLOCK_HASH_MISMATCH', 'BLOCK_NOT_CANONICAL', 'BLOCK_IDENTITY_INCONSISTENT'];
 
-export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORDS, atBlock = null, atHash = null }) {
+export async function checkEscrow({ provider, profile = null, maxRecords = CENSUS_DEFAULT_RECORDS, atBlock = null, atHash = null }) {
   const findings = [];
   const errors = [];
   const data = {};
@@ -75,13 +76,19 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
   const mapStatus = Object.fromEntries(GATES.map(name => [name, { status: aux[name]?.status ?? 'unavailable',
     count: aux[name]?.count ?? 0 }]));
   const records = census.records;
-  const rows = records.map(row => ({ row, ...classifyRecord(row, B, census.gates) }));
+  // Records are interpreted only under a runtime qualified at the census block itself.
+  const runtimeGate = await qualifyRuntimeWithSdk({ specName: census.at.specName ?? null, specVersion: census.at.specVersion ?? null,
+    transactionVersion: census.at.transactionVersion ?? null }, profile, { operation: 'channel_classification', block: B });
+  const rows = records.map(row => ({ row,
+    ...classifyQualified(row, B, census.gates?.get?.(row.channelId.toLowerCase()) ?? {}, runtimeGate) }));
 
   const sum = list => list.reduce((a, b) => a + b, 0n);
   const inBucket = bucket => rows.filter(r => r.bucket === bucket);
   const bucketView = list => ({ count: list.length, escrowRaw: sum(list.map(r => r.row.escrow)).toString(),
     escrowFlop: flop(sum(list.map(r => r.row.escrow))) });
-  const held = rows.filter(r => r.held);
+  const held = rows.filter(r => r.held === true);
+  // Unrecognized and runtime-unqualified records: neither held nor released is established.
+  const heldUnknown = rows.filter(r => r.held === null);
   const settlement = inBucket('settlement_payable');
   const deadlineMet = rows.filter(r => DEADLINE_MET_BUCKETS.includes(r.bucket));
   const unverifiedGates = rows.filter(r => r.cls === 'gates_unverified');
@@ -103,19 +110,26 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
     lockedNotActionable: bucketView(inBucket('locked_not_actionable')),
     deadlineConditionMet: bucketView(deadlineMet),
     gatesUnverified: bucketView(unverifiedGates),
+    // Face escrow of records whose held status is unknown. Never part of lockedEscrow.
+    heldStatusUnknown: bucketView(heldUnknown),
   };
   const totals = Object.fromEntries(Object.keys(CLASSES).map(key => [key, { count: 0, escrow: 0n }]));
-  for (const r of rows) { totals[r.cls].count += 1; if (r.held) totals[r.cls].escrow += r.row.escrow; }
+  for (const r of rows) { totals[r.cls].count += 1; if (r.held !== false) totals[r.cls].escrow += r.row.escrow; }
   const agents = new Set(inBucket('full_agent_refund').filter(r => r.row.agent).map(r => r.row.agent));
   deadlineMet.sort((a, b) => a.row.escrow === b.row.escrow ? (a.row.channelId < b.row.channelId ? -1 : 1)
     : a.row.escrow > b.row.escrow ? -1 : 1);
   const allGatesRead = unverifiedGates.length === 0;
+  const qualified = runtimeGate.status === 'supported';
+  // A held sum is exact only when every record read has a known held status.
+  const exactHeld = census.complete && heldUnknown.length === 0;
 
   data.escrowCensus = {
     evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
     scope: census.complete ? 'complete_enumeration' : 'bounded_partial_enumeration',
     // Every value below is an exact observation of the records read.
-    totalsBasis: census.complete ? 'observed_complete' : 'observed_partial',
+    totalsBasis: exactHeld ? 'observed_complete' : census.complete ? 'observed_complete_held_status_unknown_for_some' : 'observed_partial',
+    runtimeGate,
+    semanticBasis: qualified ? 'qualified_runtime_at_census_block' : 'raw_observation_only',
     finalizedBlock: B.toString(), finalizedHash: census.at.hash ?? null,
     block: { number: B.toString(), hash: census.at.hash ?? null, basis: census.at.basis ?? 'finalized_head',
       hashVerified: census.at.hashVerified ?? false, specVersion: census.at.specVersion ?? null,
@@ -132,18 +146,27 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
     },
     // For a partial scan, each observed sum is a floor for the same quantity over all records at this
     // block: the values are nonnegative and every counted record exists and is classified with read gates.
-    observedFloor: census.complete ? null : {
+    observedFloor: exactHeld ? null : {
       kind: 'deterministic_lower_floor',
       appliesTo: ['lockedEscrow', 'fullAgentRefund', 'settlementPayable', 'disputed', 'deadlineConditionMet'],
-      note: 'The network-wide value at this block is at least the observed value. This is not a confidence bound, and no upper bound follows.',
+      note: census.complete
+        ? 'Every record was read, but some have an unknown held status and are excluded from the held sums, so each sum is a floor. heldStatusUnknown reports their face escrow.'
+        : 'The network-wide value at this block is at least the observed value. This is not a confidence bound, and no upper bound follows.',
     },
     auxiliaryMaps: mapStatus,
     gateLookups: census.gateLookups ?? null,
-    actionabilityBasis: allGatesRead ? 'deadline_conditions_with_all_gates_read' : 'some_gates_unverified',
+    // Actionability is assessed only under a qualified runtime; otherwise no deadline condition was evaluated.
+    actionabilityBasis: !qualified ? 'not_assessed_runtime_unqualified'
+      : allGatesRead ? 'deadline_conditions_with_all_gates_read' : 'some_gates_unverified',
+    runtimeGateStatus: runtimeGate.status,
+    heldStatusUnknownCount: heldUnknown.length,
+    heldStatusUnknownEscrowFlop: observed.heldStatusUnknown.escrowFlop,
     deadlineRules: DEADLINE_RULES,
     classes: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, {
       count: value.count, escrowRaw: CLASSES[key].held ? value.escrow.toString() : null,
-      escrowFlop: CLASSES[key].held ? flop(value.escrow) : null, bucket: CLASSES[key].bucket,
+      escrowFlop: CLASSES[key].held ? flop(value.escrow) : null,
+      ...(CLASSES[key].held === null ? { faceEscrowRaw: value.escrow.toString(), heldStatus: 'unknown' } : {}),
+      bucket: CLASSES[key].bucket,
       releasedBy: CLASSES[key].release, recoveryCall: CLASSES[key].call,
       deadlineRule: CLASSES[key].rule ? DEADLINE_RULES[CLASSES[key].rule].rule : null,
     }])),
@@ -176,11 +199,24 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
     code: census.complete ? 'ESCROW_CENSUS_COMPLETE' : 'ESCROW_CENSUS_PARTIAL', category: 'escrow', severity: 'info',
     confidence: 'confirmed', origin: null,
     title: census.complete ? 'Escrow census covers every channel record' : 'Escrow census read a bounded subset of channel records',
-    summary: `Observed: ${observed.lockedEscrowFlop} FLOP is held by ${observed.lockedCount} channel(s) that are not closed, in ${scope} at ${blockRef}.${
-      census.complete ? '' : ' This describes the records read only. It is not a network-wide estimate, and records outside the scan may hold more.'}`,
+    summary: qualified
+      ? `Observed: ${observed.lockedEscrowFlop} FLOP is held by ${observed.lockedCount} channel(s) that are not closed, in ${scope} at ${blockRef}.${
+        census.complete ? '' : ' This describes the records read only. It is not a network-wide estimate, and records outside the scan may hold more.'}${
+        heldUnknown.length ? ` ${heldUnknown.length} record(s) with ${observed.heldStatusUnknown.escrowFlop} FLOP face escrow have an unknown held status and are excluded, so the held sum is a floor.` : ''}`
+      : `Read ${scope} at ${blockRef}. The runtime at that block is not qualified for channel classification, so no record is classified and no held, refund or deadline total is asserted.`,
     evidence: data.escrowCensus.coverage,
     recommendations: census.complete ? [] : [`Raise --max-records (up to ${CENSUS_MAX_RECORDS}) to read more records.`],
   }));
+  if (!qualified) {
+    findings.push(finding({
+      code: 'ESCROW_RUNTIME_NOT_QUALIFIED', category: 'escrow', severity: 'warn', confidence: 'confirmed',
+      origin: runtimeGate.status === 'unsupported' ? 'compatibility' : 'unknown',
+      title: 'Census records are not interpreted: the runtime at the census block is not qualified',
+      summary: `Runtime at ${blockRef}: ${describeGate(runtimeGate)}. ${heldUnknown.length} record(s) with ${observed.heldStatusUnknown.escrowFlop} FLOP face escrow are reported as raw observations only. No recovery, refund or settlement condition is asserted.`,
+      evidence: { runtimeGate, heldStatusUnknown: observed.heldStatusUnknown },
+      recommendations: ['Check `flop-inspect runtime`, and use a release that qualifies this runtime before relying on census classes.'],
+    }));
+  }
   if (observed.deadlineConditionMet.count) {
     findings.push(finding({
       code: 'ESCROW_PAST_DEADLINE_CONDITION', category: 'escrow', severity: 'warn', confidence: 'confirmed', origin: 'unknown',
@@ -223,7 +259,7 @@ export async function checkEscrow({ provider, maxRecords = CENSUS_DEFAULT_RECORD
   if (totals.unrecognized.count) {
     findings.push(finding({ code: 'ESCROW_STATE_UNRECOGNIZED', category: 'escrow', severity: 'warn', confidence: 'confirmed',
       origin: 'compatibility', title: 'Some channel records use an unknown state',
-      summary: `${totals.unrecognized.count} record(s) were not classified and are excluded from the totals.` }));
+      summary: `${totals.unrecognized.count} record(s) were not classified. Their held status is unknown: they are excluded from every held and refund total and reported under heldStatusUnknown, and the totals are floors.` }));
   }
   return { findings, data, errors };
 }

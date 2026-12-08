@@ -90,7 +90,7 @@ const quoting = (quotes, spendable = 100n) => ({ ...wallet(spendable),
   getFeeQuote: async kind => quotes[kind] === undefined ? null : quotes[kind] });
 
 test('a candidate the wallet can open but not recover is rejected for recovery', async () => {
-  // escrow 50 + open fee 10 = 60 fits 100; plus the larger recovery quote (45) does not.
+  // escrow 50 + open fee 10 = 60 fits 100; plus the required timeout quote (45) does not.
   const result = await assessPreflight({ provider: quoting({ timeout: 45n, expire_force_open: 20n }), address: 'sample', offers: [offer()] });
   const pre = result.data.preflight;
   assert.equal(pre.status, 'blocked');
@@ -99,12 +99,19 @@ test('a candidate the wallet can open but not recover is rejected for recovery',
   assert.equal(pre.candidates[0].walletCanCover, true);
   assert.equal(pre.candidates[0].walletCanRecover, false);
   assert.equal(pre.candidates[0].worstCaseRaw, '105');
-  assert.deepEqual(pre.recoveryFee, { raw: '45', call: 'timeout', kind: 'illustrative_quote', basis: 'current_fee_multiplier', includedInWalletCheck: true,
-    quoted: [{ call: 'timeout', raw: '45' }, { call: 'expire_force_open', raw: '20' }] });
+  assert.equal(pre.recoveryFee.raw, '45');
+  assert.equal(pre.recoveryFee.call, 'timeout');
+  assert.equal(pre.recoveryFee.kind, 'illustrative_quote');
+  assert.equal(pre.recoveryFee.includedInWalletCheck, true);
+  assert.deepEqual(pre.recoveryFee.requiredCalls, ['timeout']);
+  assert.equal(pre.recoveryFee.modeledOpening, 'signed_offer_open');
+  assert.deepEqual(pre.recoveryFee.quoted, [{ call: 'timeout', raw: '45' }, { call: 'expire_force_open', raw: '20' }]);
+  assert.deepEqual(pre.recoveryFee.calls.map(row => [row.call, row.required, row.status, row.raw]),
+    [['timeout', true, 'quoted', '45'], ['expire_force_open', false, 'quoted', '20']]);
   // The scenario totals never contain recovery, so the v0.5.0 meaning of `excludes` is kept.
   assert.ok(pre.excludes.includes('recovery_fees'));
   assert.match(result.findings[0].summary, /recovery 1/);
-  assert.match(result.findings[0].summary, /about .* FLOP more for timeout \(illustrative quote at the current fee multiplier/);
+  assert.match(result.findings[0].summary, /about .* FLOP more for timeout \(illustrative quote at finalized block .* and the current fee multiplier/);
   assert.match(result.findings[0].summary, /fees can be higher/);
   assert.equal(exit(result), 1);
 });
@@ -128,17 +135,53 @@ test('an unquotable recovery fee never rejects but leaves a wallet candidate unr
   assert.equal(pre.recoveryFee.kind, 'unknown');
   assert.ok(pre.excludes.includes('recovery_fees'));
   assert.match(result.findings[0].summary, /lack the recovery fee quote/);
-  assert.match(result.findings[0].summary, /Recovery fees could not be quoted, so no candidate can qualify/);
+  assert.match(result.findings[0].summary, /required recovery fee \(timeout\) could not be quoted, so no candidate can qualify/);
   // Estimate mode never needs the recovery quote.
   const estimate = await assessPreflight({ provider: { getFeeQuote: async () => null }, offers: [offer()] });
   assert.equal(estimate.data.preflight.status, 'scenario_estimated');
 });
 
-test('a failing recovery quote read is tolerated like a missing one', async () => {
-  const provider = { ...wallet(), getFeeQuote: async kind => { if (kind === 'timeout') throw new Error('x'); return 30n; } };
+// FI-01 (v0.7.0): v0.6.1 required this case to qualify on the expireForceOpen quote alone.
+test('FI-01: a failed timeout quote is never replaced by the expireForceOpen quote', async () => {
+  // Review case, raw units: free and spendable 100, existential deposit 10, escrow 50, opening fee 10.
+  const failing = { ...wallet(), getFeeQuote: async kind => { if (kind === 'timeout') throw new Error('x'); return 20n; } };
+  const result = await assessPreflight({ provider: failing, address: 'sample', offers: [offer()] });
+  const pre = result.data.preflight;
+  assert.equal(pre.status, 'inconclusive');
+  assert.equal(pre.candidates[0].verdict, 'unresolved');
+  assert.equal(pre.candidates[0].walletCanRecover, null);
+  assert.equal(pre.candidates[0].worstCaseRaw, null);
+  assert.equal(pre.recoveryFee.raw, null);
+  assert.equal(pre.recoveryFee.complete, false);
+  assert.deepEqual(pre.recoveryFee.missingRequired, ['timeout']);
+  assert.deepEqual(pre.recoveryFee.calls.map(row => [row.call, row.status, row.raw]),
+    [['timeout', 'read_failed', null], ['expire_force_open', 'quoted', '20']]);
+  assert.equal(exit(result), 0);
+  assert.equal(exitCodeForReport(buildReport({ command: 'preflight', network: 'testnet', ...result }), { strict: true }), 1);
+  // Paired case: the same wallet with a timeout quote of 45 is blocked at a modeled cost of 105.
+  const quoted = await assessPreflight({ provider: { ...wallet(), getFeeQuote: async kind => kind === 'timeout' ? 45n : 20n },
+    address: 'sample', offers: [offer()] });
+  assert.equal(quoted.data.preflight.status, 'blocked');
+  assert.equal(quoted.data.preflight.candidates[0].worstCaseRaw, '105');
+  assert.equal(quoted.data.preflight.candidates[0].walletCanRecover, false);
+  // An unavailable (null) timeout quote behaves like a failed read.
+  const unavailable = await assessPreflight({ provider: { ...wallet(), getFeeQuote: async kind => kind === 'timeout' ? null : 20n },
+    address: 'sample', offers: [offer()] });
+  assert.equal(unavailable.data.preflight.status, 'inconclusive');
+  assert.equal(unavailable.data.preflight.recoveryFee.calls[0].status, 'unavailable');
+});
+
+test('FI-01: a timeout quote alone is complete; the expireForceOpen quote is informative only', async () => {
+  const provider = { ...wallet(), getFeeQuote: async kind => { if (kind === 'expire_force_open') throw new Error('x'); return 20n; } };
   const result = await assessPreflight({ provider, address: 'sample', offers: [offer()] });
-  assert.equal(result.data.preflight.recoveryFee.call, 'expire_force_open');
-  assert.equal(result.data.preflight.candidates[0].walletCanRecover, true);
+  assert.equal(result.data.preflight.status, 'scenario_within_wallet');
+  assert.equal(result.data.preflight.recoveryFee.call, 'timeout');
+  assert.equal(result.data.preflight.candidates[0].worstCaseRaw, '80');
+  // A larger expireForceOpen quote does not raise the required recovery cost of a signed-offer open.
+  const larger = await assessPreflight({ provider: { ...wallet(), getFeeQuote: async kind => kind === 'timeout' ? 20n : 999n },
+    address: 'sample', offers: [offer()] });
+  assert.equal(larger.data.preflight.candidates[0].worstCaseRaw, '80');
+  assert.equal(larger.data.preflight.status, 'scenario_within_wallet');
 });
 
 test('the budget compares the opening total only, not the recovery worst case', async () => {

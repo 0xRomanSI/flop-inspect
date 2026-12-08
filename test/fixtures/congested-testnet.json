@@ -7,7 +7,7 @@
     "bestNumber": "558402",
     "timestampMs": 1796180700000,
     "specName": "flop-testnet",
-    "specVersion": 1014042,
+    "specVersion": 1014049,
     "transactionVersion": 2,
     "voucherCutoffBlock": "448897",
     "basePerTurn": "1"

@@ -7,7 +7,7 @@
     "bestNumber": "558001",
     "timestampMs": 1796173200000,
     "specName": "flop-testnet",
-    "specVersion": 1014042,
+    "specVersion": 1014049,
     "transactionVersion": 2,
     "basePerTurn": "1"
   },

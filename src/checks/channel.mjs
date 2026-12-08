@@ -4,6 +4,7 @@
 import { finding, transportFailure } from '../model.mjs';
 import { extractTerminalProof } from '../chain.mjs';
 import { classifyChannel } from '../channel-classify.mjs';
+import { describeGate, qualifyRuntimeWithSdk } from '../runtime-gate.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
 
 const ACTIVE_STATES = ['Open', 'Settling', 'PendingAck'];
@@ -72,6 +73,9 @@ export async function checkChannel({
   }
 
   const finalized = snapshot.finalizedNumber;
+  // The record is interpreted only under a runtime qualified for channel classification at this block.
+  const runtimeGate = await qualifyRuntimeWithSdk({ specName: snapshot.specName, specVersion: snapshot.specVersion,
+    transactionVersion: snapshot.transactionVersion }, profile, { operation: 'channel_classification', block: finalized });
   data.channel = {
     channelId,
     finalizedBlock: finalized.toString(),
@@ -90,6 +94,8 @@ export async function checkChannel({
     pricePerGn: text(ch.pricePerGn),
     terminalBlockSearch: null,
     explorerHint: null,
+    runtimeGate,
+    runtimeGateStatus: runtimeGate.status,
   };
 
   if (ch.unrecognizedState) {
@@ -99,6 +105,15 @@ export async function checkChannel({
       summary: `Finalized storage reports state "${sanitizeText(ch.state, 40)}". The runtime may be newer than this tool supports.`,
       evidence: data.channel,
       recommendations: ['Check `flop-inspect runtime` and update FLOP Inspect if a newer release supports this runtime.'],
+    });
+  } else if (ACTIVE_STATES.includes(ch.state) && runtimeGate.status !== 'supported') {
+    push({
+      code: 'CHANNEL_RUNTIME_NOT_QUALIFIED', severity: 'warn', confidence: 'confirmed',
+      origin: runtimeGate.status === 'unsupported' ? 'compatibility' : 'unknown',
+      title: 'Channel record read, but not interpreted: the runtime is not qualified',
+      summary: `Finalized storage reports ${ch.state} with ${formatFlop(ch.escrow, 4)} FLOP escrow at block ${finalized}. Runtime check: ${describeGate(runtimeGate)}. No deadline condition, recovery call or refund is asserted.`,
+      evidence: data.channel,
+      recommendations: ['Check `flop-inspect runtime`. Use a release that qualifies this runtime before any recovery decision.'],
     });
   } else if (ACTIVE_STATES.includes(ch.state)) {
     await reportActive(classifyChannel(ch, finalized, gates));
@@ -117,7 +132,8 @@ export async function checkChannel({
     } catch {
       search = { block: null, reason: 'historical_state_unavailable', steps: 0 };
     }
-    data.channel.terminalBlockSearch = { block: text(search.block), reason: search.reason ?? null, steps: search.steps ?? 0 };
+    data.channel.terminalBlockSearch = { block: text(search.block), reason: search.reason ?? null, steps: search.steps ?? 0,
+      qualifiedFrom: search.qualifiedFrom ?? null };
     if (search.block !== null && search.block !== undefined) {
       height = search.block;
       basis = 'storage_search';
@@ -133,13 +149,28 @@ export async function checkChannel({
 
   let proof = null;
   let evidenceRead = false;
+  let eventGate = null;
   if (height !== null && height > finalized) {
     errors.push({ source: 'blockEvidence', fatal: atBlock !== null, origin: 'configuration', message: 'The requested block is beyond the finalized head.' });
   } else if (height !== null) {
     try {
-      const rows = await provider.getBlockEvidence(height);
+      const read = provider.getBlockEvidenceWithRuntime ? await provider.getBlockEvidenceWithRuntime(height)
+        : { rows: await provider.getBlockEvidence(height), runtime: null };
       evidenceRead = true;
-      proof = extractTerminalProof(rows, channelId, address, profile.voucherAssets?.agent ?? null);
+      // Event argument positions are decoded only under a runtime qualified for them at that block.
+      eventGate = await qualifyRuntimeWithSdk(read.runtime, profile, { operation: 'terminal_events', block: height });
+      data.channel.terminalEventRuntimeGate = eventGate;
+      if (eventGate.status === 'supported') {
+        proof = extractTerminalProof(read.rows, channelId, address, profile.voucherAssets?.agent ?? null);
+      } else {
+        push({
+          code: 'CHANNEL_TERMINAL_EVENT_NOT_INTERPRETED', severity: 'warn', confidence: 'confirmed',
+          origin: eventGate.status === 'unsupported' ? 'compatibility' : 'unknown',
+          title: 'Block evidence read, but its events are not decoded: the runtime at that block is not qualified',
+          summary: `Runtime at block ${height}: ${describeGate(eventGate)}. No closing outcome, payment or refund is asserted from this block.`,
+          evidence: { block: height.toString(), runtimeGate: eventGate },
+        });
+      }
     } catch {
       errors.push({ source: 'blockEvidence', fatal: atBlock !== null,
         message: 'Finalized block evidence unavailable. The RPC may require archived state.' });
@@ -159,7 +190,8 @@ export async function checkChannel({
   } else if (ch.state === 'Closed') {
     const reason = !evidenceRead && height === null
       ? data.channel.terminalBlockSearch?.reason ?? 'no_block_source'
-      : evidenceRead ? 'no_terminal_event_in_block' : 'block_evidence_unavailable';
+      : evidenceRead && eventGate?.status !== 'supported' ? 'terminal_event_runtime_unqualified'
+        : evidenceRead ? 'no_terminal_event_in_block' : 'block_evidence_unavailable';
     push({
       code: 'CHANNEL_CLOSED_OUTCOME_UNRESOLVED', severity: 'warn', confidence: 'confirmed',
       title: 'Channel is Closed, but its closing outcome could not be confirmed',
@@ -168,6 +200,17 @@ export async function checkChannel({
       recommendations: [
         'Pass the closing block via --at-block <height>, or use an RPC that serves historical state.',
       ],
+    });
+  } else if (ch.state === 'Absent' && runtimeGate.status !== 'supported') {
+    // Only the observation is reported: under an unqualified runtime neither the storage key nor the
+    // retention of closed records is established.
+    push({
+      code: 'CHANNEL_ABSENT_RUNTIME_NOT_QUALIFIED', severity: 'warn', confidence: 'unknown',
+      origin: runtimeGate.status === 'unsupported' ? 'compatibility' : 'unknown',
+      title: 'No channel record was read, under a runtime that is not qualified',
+      summary: `The storage read at finalized block ${finalized} returned no record for this ID. Runtime check: ${describeGate(runtimeGate)}. Whether the channel exists, existed or was closed is not established.`,
+      evidence: data.channel,
+      recommendations: ['Check `flop-inspect runtime`, and retry with a release that qualifies this runtime.'],
     });
   } else if (ch.state === 'Absent') {
     push({
@@ -178,7 +221,7 @@ export async function checkChannel({
       recommendations: ['Check the channel ID and the network profile, then retry after the opening block is finalized.'],
     });
   }
-  if (!proof && atBlock !== null && evidenceRead && ch.state !== 'Closed') {
+  if (!proof && atBlock !== null && evidenceRead && eventGate?.status === 'supported' && ch.state !== 'Closed') {
     push({
       code: 'CHANNEL_TERMINAL_EVENT_NOT_FOUND', severity: 'warn', confidence: 'confirmed',
       title: 'Requested block did not contain a matching terminal event',
@@ -308,23 +351,48 @@ export async function checkChannel({
       block: p.block.toString(),
       txHash: p.tx,
       viaHook: p.viaHook,
+      // paid is derived from the decoded miner amount (true > 0, false = 0 or no payment field, null unknown).
       paid: p.paid,
-      refundedFlop: p.refunded === null ? null : formatFlop(p.refunded, 6),
+      paidBasis: p.paidBasis,
+      disposition: p.disposition ?? null,
+      // Exact event amounts as decimal raw strings; the FLOP strings carry all 18 decimals.
+      refundedRaw: text(p.refunded),
+      refundedFlop: p.refunded === null ? null : formatFlop(p.refunded, 18),
+      agentVoucherMintRaw: text(p.mint),
       agentVoucherMintFlop: p.mint === null ? null : formatFlop(p.mint, 18),
       agentVoucherRecipient: p.voucherRecipient,
+      minerPaidRaw: text(p.minerPaid),
       minerPaidFlop: p.minerPaid === null ? null : formatFlop(p.minerPaid, 18),
+      burnedRaw: text(p.burned),
       burnedFlop: p.burned === null ? null : formatFlop(p.burned, 18),
+      minerSlashedRaw: text(p.slashed),
       minerSlashedFlop: p.slashed === null || p.slashed === undefined ? null : formatFlop(p.slashed, 18),
+      deliveredGn: text(p.deliveredGn),
+      buyerDamagesRaw: text(p.buyerDamages),
       // Settled and the fraud events carry no refund field; the refunded amount is null, never zero.
       refundAmountBasis: p.refunded !== null ? 'event' : 'not_in_event',
       aggregateGn: p.aggregateGn?.toString() ?? null,
       cooperative: p.cooperative,
     };
-    const [code, severity, title] = OUTCOMES[p.outcome] ?? ['CHANNEL_CLOSED_OUTCOME_UNRESOLVED', 'warn',
+    let [code, severity, title] = OUTCOMES[p.outcome] ?? ['CHANNEL_CLOSED_OUTCOME_UNRESOLVED', 'warn',
       'Closing event is not recognized by this version'];
+    // A forward settlement's disposition decides its meaning: only a delivered or take-or-pay outcome
+    // with a positive decoded miner payment is reported as a paid settlement.
+    if (p.outcome === 'forward_settled') {
+      const paidOk = p.paid === true && ['Delivered', 'TakeOrPay'].includes(p.disposition);
+      severity = paidOk ? 'ok' : 'warn';
+      title = paidOk ? `RPC evidence records a finalized forward settlement (${p.disposition})`
+        : `RPC evidence records a finalized forward close with disposition ${p.disposition ?? 'unknown'}${p.paid === true ? '' : p.paid === false ? ' and no miner payment' : ' and an unknown miner payment'}`;
+    } else if (p.outcome === 'settled' && p.paid !== true) {
+      severity = 'warn';
+      title = p.paid === false ? 'RPC evidence records a finalized settlement with zero miner payment'
+        : 'RPC evidence records a finalized settlement whose miner payment could not be decoded';
+    }
     const where = p.tx ? `tx ${p.tx}` : 'block hook';
-    const refund = p.refunded !== null && (!p.paid || p.outcome === 'transcript_voided')
-      ? `, refunding ${formatFlop(p.refunded, 4)} FLOP${p.outcome === 'transcript_voided' ? ` and paying the miner ${formatFlop(p.minerPaid ?? 0n, 4)} FLOP` : ''}. Recovery fees are separate`
+    const refund = p.outcome === 'forward_settled'
+      ? ` with disposition ${p.disposition ?? 'unknown'}: miner paid ${p.minerPaid === null ? 'an unknown amount' : `${formatFlop(p.minerPaid, 18)} FLOP`}, buyer refunded ${p.refunded === null ? 'an unknown amount' : `${formatFlop(p.refunded, 18)} FLOP`}`
+      : p.refunded !== null && (p.paid !== true || p.outcome === 'transcript_voided')
+      ? `, refunding ${formatFlop(p.refunded, 18)} FLOP${p.outcome === 'transcript_voided' ? ` and paying the miner ${p.minerPaid === null ? 'an unknown amount' : `${formatFlop(p.minerPaid, 18)} FLOP`}` : ''}. Recovery fees are separate`
       : ['fraud_upheld', 'toploc_fraud_upheld'].includes(p.outcome)
         ? `. The event records a ${formatFlop(p.slashed ?? 0n, 4)} FLOP slash and does not state the agent refund, so the refunded amount stays unresolved`
         : '';

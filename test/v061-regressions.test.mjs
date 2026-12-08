@@ -65,8 +65,9 @@ test('network reports FEE_ABOVE_SDK_OPEN_CEILING only above the runtime-specific
 test('diagnose classifies the new SDK 0.16.0 pre-submit refusals', () => {
   const fee = diagnoseErrorInput('direct session open refused: chain fee multiplier 63.25x exceeds ceiling 50x');
   assert.equal(fee.findings[0].code, 'FEE_MULTIPLIER_CEILING_REFUSED');
-  assert.deepEqual(fee.findings[0].evidence, { multiplier: '63.25', ceiling: '50' });
-  assert.match(fee.findings[0].summary, /nothing was opened or paid/);
+  assert.deepEqual(fee.findings[0].evidence, { multiplier: '63.25', ceiling: '50', context: 'direct session open' });
+  // v0.7.0 (FI-07): the statement is scoped to the attempted open.
+  assert.match(fee.findings[0].summary, /Nothing was submitted for this attempted open/);
   assert.equal(diagnoseErrorInput('{"code":"FEE_MULTIPLIER_EXCEEDED"}').findings[0].code, 'FEE_MULTIPLIER_CEILING_REFUSED');
 
   const unready = diagnoseErrorInput('AuthenticatedMinerUnreadyError: miner has no valid ready info proof for its pinned identity');

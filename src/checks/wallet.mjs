@@ -1,7 +1,8 @@
 import { finding } from '../model.mjs';
 import { validateAddress } from '../chain.mjs';
 import { formatFlop, sanitizeText } from '../format.mjs';
-import { DEADLINE_MET_BUCKETS, classifyChannel } from '../channel-classify.mjs';
+import { DEADLINE_MET_BUCKETS, classifyQualified } from '../channel-classify.mjs';
+import { describeGate, qualifyRuntimeWithSdk } from '../runtime-gate.mjs';
 
 const ACTIVE = ['Open', 'Settling', 'PendingAck'];
 const HINT_LIMIT = 25;
@@ -83,6 +84,10 @@ export async function checkWallet({ provider, profile, address }) {
   }
   data.channels.explorerHintCount = hints.length;
   const accountId = (await validateAddress(address, profile.ss58Format)).accountIdHex;
+  // Hinted channels are read at the finalized head; they are classified only under a qualified runtime.
+  const runtimeGate = await qualifyRuntimeWithSdk({ specName: snapshot.specName, specVersion: snapshot.specVersion,
+    transactionVersion: snapshot.transactionVersion }, profile, { operation: 'channel_classification', block: snapshot.finalizedNumber });
+  data.channels.runtimeGate = runtimeGate;
   const checked = hints.slice(0, VERIFY_LIMIT);
   data.channels.hintsNotVerified = hints.length - checked.length;
   const reads = await Promise.allSettled(checked.map(id => provider.getChannelEvidence(id)));
@@ -95,7 +100,7 @@ export async function checkWallet({ provider, profile, address }) {
     const { channel, gates, block } = read.value;
     if (channel.agentAccountId !== accountId || !ACTIVE.includes(channel.state)) continue;
     // Same classifier and same-block gates as `channel` and `escrow`.
-    const c = classifyChannel(channel, block.number, gates);
+    const c = classifyQualified(channel, block.number, gates, runtimeGate);
     data.channels.verifiedActiveOrStuck.push({
       channelId: channel.channelId, state: channel.state, escrowFlop: formatFlop(channel.escrow, 18),
       class: c.cls, bucket: c.bucket, deadlineBlock: c.deadline === null ? null : c.deadline.toString(),
@@ -111,6 +116,14 @@ export async function checkWallet({ provider, profile, address }) {
       `Escrow remains in finalized channels whose deadline condition holds, with every gate read. Calls: ${[...new Set(stuck.map(c => c.recoveryCall).filter(Boolean))].join(', ') || 'none'}. A deadline condition is not an authorization.`,
       { channels: stuck },
       [`Inspect with flop-inspect channel ${sanitizeText(stuck[0].channelId)} for channel state and the recovery fee estimate.`]);
+  }
+  const unqualified = data.channels.verifiedActiveOrStuck.filter(channel => channel.class === 'runtime_unqualified');
+  if (unqualified.length) {
+    findings.push(finding({ code: 'WALLET_CHANNELS_RUNTIME_NOT_QUALIFIED', category: 'wallet', severity: 'warn',
+      confidence: 'confirmed', origin: runtimeGate.status === 'unsupported' ? 'compatibility' : 'unknown',
+      title: 'Active channels were read but not interpreted: the runtime is not qualified',
+      summary: `${unqualified.length} active channel(s) are reported as raw records only. Runtime check: ${describeGate(runtimeGate)}. No channel is reported as stuck or recoverable.`,
+      evidence: { channels: unqualified, runtimeGate } }));
   }
   const unverified = data.channels.verifiedActiveOrStuck.filter(channel => channel.class === 'gates_unverified');
   if (unverified.length) {

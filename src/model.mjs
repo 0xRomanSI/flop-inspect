@@ -6,9 +6,11 @@ export const SCHEMA_VERSION = 'flop-inspect/v1';
 /**
  * Version of the `data` contract inside the unchanged v1 envelope. 2 is the v0.5.0 evidence contract:
  * no escrow extrapolation, scenario-labeled preflight totals, null refunds where an event omits them.
+ * 3 is the v0.7.0 contract: semantic fields only under a qualified runtime, unknown held status, the
+ * required recovery quote, head-based fee policy, decoded payment status and exact event amounts.
  * See docs/migration.md.
  */
-export const DATA_CONTRACT = 2;
+export const DATA_CONTRACT = 3;
 export const LEGACY_SCHEMA_VERSION = 'flop-doctor/v1';
 
 function fingerprint(codes) {
@@ -175,6 +177,11 @@ export const SCHEMA_DOC = {
     terminalAmounts: 'An amount is reported only when the closing event carries it. Settled and fraud events carry no refund, so refunded amounts are null with basis not_in_event.',
     preflightTotals: 'Escrow bounds hold for one reference request; opening fees are illustrative quotes; totals are scenario estimates, never upper or lower bounds.',
     offerCoverage: 'Bounded indexer sample. scanComplete is true only when every requested page succeeded and every feed/model task was read.',
+    runtimeQualification: 'Classes, deadline conditions, recovery calls, refund buckets and decoded closing events are reported only when the runtime at the interpreted block matches the profile spec name and transaction version, is in the bundled SDK allowlist and uses a layout this release verified. Otherwise records are raw observations with an unknown held status.',
+    heldStatus: 'A record whose held status is unknown is never summed as held or released; held totals are then floors.',
+    recoveryQuote: 'preflight requires the quote of the recovery call the modeled opening needs (timeout for a signed-offer open). A quote for another call never substitutes for it.',
+    feePolicy: 'The default SDK fee ceiling is compared with the finalized head multiplier; a missing head read is unknown. The median describes congestion only.',
+    payments: 'paid is derived from a decoded miner amount: true above zero, false at zero or where the event has no payment field, null when the amount is missing. Event amounts are exact raw decimal strings.',
   },
   severities: SEVERITIES,
   confidences: CONFIDENCES,
@@ -193,7 +200,7 @@ SCHEMA_DOC.jsonSchema = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   title: 'FLOP Inspect diagnostic report v1',
   type: 'object',
-  required: ['schema', 'fingerprint', 'readOnly', 'keyless', 'command', 'network', 'sourceMode',
+  required: ['schema', 'dataContract', 'fingerprint', 'readOnly', 'keyless', 'command', 'network', 'sourceMode',
     'checkedAt', 'verdict', 'counts', 'findings', 'recommendations', 'data', 'errors'],
   properties: {
     schema: { const: SCHEMA_VERSION },

@@ -124,7 +124,7 @@ test('replay: the wallet-independent estimate reports a scenario total, never a 
 
 test('replay: a pinned-block escrow census is reproducible from the block reference', async () => {
   const { provider, replay } = replayProvider();
-  const result = await checkEscrow({ provider, ...REFERENCE_CENSUS });
+  const result = await checkEscrow({ provider, profile, ...REFERENCE_CENSUS });
   assert.deepEqual(replay.misses, []);
   const census = result.data.escrowCensus;
   assert.deepEqual([census.block.number, census.block.basis, census.block.hashVerified], ['770000', 'pinned_block', true]);
@@ -149,7 +149,7 @@ test('replay: a pinned-block escrow census is reproducible from the block refere
   assert.equal(total, 500);
   assert.equal(census.classes.closed.escrowRaw, null);
   // A second replay of the same pinned block yields identical observations.
-  const again = await checkEscrow({ provider: replayProvider().provider, ...REFERENCE_CENSUS });
+  const again = await checkEscrow({ provider: replayProvider().provider, profile, ...REFERENCE_CENSUS });
   assert.deepEqual(again.data.escrowCensus.observed, census.observed);
   assert.deepEqual(again.data.escrowCensus.classes, census.classes);
 });

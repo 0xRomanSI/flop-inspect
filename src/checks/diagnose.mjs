@@ -23,7 +23,7 @@ export function flattenErrorInput(rawInput) {
           queue.push(...item.slice(0, 20));
         } else if (item && typeof item === 'object') {
           const scalar = {};
-          for (const key of ['message', 'error', 'code', 'reason', 'detail', 'status', 'action', 'retryAfterSeconds',
+          for (const key of ['name', 'message', 'error', 'code', 'reason', 'detail', 'status', 'action', 'retryAfterSeconds',
             'retry_after_seconds', 'minEscrowFlop', 'minimumFlop', 'min_flop_per_turn', 'feeMultiplier', 'fee_multiplier']) {
             if (typeof item[key] === 'string') scalar[key] = sanitizeText(item[key], 500);
             if (typeof item[key] === 'number') scalar[key] = item[key];
@@ -136,6 +136,14 @@ function diagnoseDirectSession(envelope, add) {
       'The CLI reports a confirmed escrow refund',
       `Recovery ${recoveryCode} via ${recoveryStage} is reported as confirmed. Verify the finalized closing event independently.`,
       [inspect], evidence);
+  } else if (recoveryOutcome === 'confirmed' && recoveryCode === 'TERMINAL_OUTCOME') {
+    // SDK 0.16.0 direct-session-chain: while reconciling a cooperative close, the SDK found a finalized
+    // terminal event other than Settled for the channel. The channel is closed; who was paid what is
+    // established only by that finalized event, which this offline report has not read.
+    add('DIRECT_SESSION_TERMINAL_OUTCOME_REPORTED', 'channel', 'unknown', 'warn', 'likely',
+      'The CLI reports that the channel was closed by another terminal outcome',
+      `Recovery via ${recoveryStage} reports a confirmed ${recoveryCode}: the channel reached a finalized terminal event other than a cooperative Settled. This is the caller's report. The payment split and any refund stay unresolved until the finalized closing event is read.`,
+      [inspect, 'Do not repeat a settlement or recovery call for this channel.'], evidence);
   } else if (recoveryOutcome === 'confirmed' && recoveryCode === 'SETTLEMENT_POSTED') {
     add('DIRECT_SESSION_SETTLEMENT_POSTED', 'channel', null, 'info', 'likely',
       'The CLI reports a posted unilateral settlement',
@@ -248,19 +256,35 @@ export function diagnoseErrorInput(rawInput) {
       'SDK reported an incompatible runtime', 'The loaded release rejected the active runtime version.',
       ['Compare the installed release and exact runtime allowlist with flop-inspect runtime --check-dir.']);
   }
-  const ceiling = /fee multiplier ([0-9]{1,9}(?:\.[0-9]{1,18})?)x exceeds ceiling ([0-9]{1,9}(?:\.[0-9]{1,18})?)x/i.exec(text);
+  const ceiling = /(?:\b([a-z][a-z ]{0,40}?) refused: )?chain fee multiplier ([0-9]{1,9}(?:\.[0-9]{1,18})?)x exceeds ceiling ([0-9]{1,9}(?:\.[0-9]{1,18})?)x/i.exec(text);
   if (ceiling || /\b(?:FEE_MULTIPLIER_EXCEEDED|FeeMultiplierExceededError)\b/.test(text)) {
-    add('FEE_MULTIPLIER_CEILING_REFUSED', 'network', 'configuration', 'warn', 'confirmed',
+    // The SDK message names its context: "direct session open" for a new session, "long session open"
+    // for a long session's first open or a rollover of an already funded session.
+    const context = ceiling?.[1] ? ceiling[1].toLowerCase().trim() : null;
+    const scope = context === 'direct session open'
+      ? 'Nothing was submitted for this attempted open, so it opened and paid nothing.'
+      : context === 'long session open'
+        ? 'This attempted open was not submitted. If it was a rollover, the previously funded channel is not affected by the refusal and may still hold escrow; inspect it separately.'
+        : 'This attempted open was not submitted. The message does not say whether a previously funded channel exists; inspect any channel of the session separately.';
+    add('FEE_MULTIPLIER_CEILING_REFUSED', 'network', 'configuration', 'warn', 'likely',
       'The client refused to open a session above its fee ceiling',
-      `${ceiling ? `The chain fee multiplier ${ceiling[1]}x exceeded the caller ceiling ${ceiling[2]}x. ` : ''}SDK 0.16.0 and CLI 0.11.1 check this before anything is submitted (default 50x from runtime 1014049, 5,000x on older runtimes), so nothing was opened or paid.`,
+      `${ceiling ? `The caller reports a chain fee multiplier of ${ceiling[2]}x above the ceiling ${ceiling[3]}x. ` : 'The caller reports a fee-ceiling refusal. '}SDK 0.16.0 and CLI 0.11.1 check this before submitting an open (default 50x from runtime 1014049, 5,000x on older runtimes). ${scope}`,
       ['Wait for fees to fall and check `flop-inspect network --fee-history 6`. A higher ceiling also raises what a failed session costs to recover.'],
-      ceiling ? { multiplier: ceiling[1], ceiling: ceiling[2] } : {});
+      { ...(ceiling ? { multiplier: ceiling[2], ceiling: ceiling[3] } : {}), context: ['direct session open', 'long session open'].includes(context) ? context : null });
   }
-  if (/\bAuthenticatedMinerUnreadyError\b|miner has no valid ready info proof/i.test(text)) {
-    add('MINER_SIGNED_UNREADY', 'offers', 'upstream', 'warn', 'confirmed',
-      'The miner signed a statement that it is not ready',
-      'SDK 0.16.0 verified a fresh signed readiness response from the pinned miner that says it cannot serve this model now. The refusal comes before funding.',
+  // SDK 0.16.0 peer-info: the same message is used for a generic failed proof verification and for the
+  // authenticated negative response. Only the exception name AuthenticatedMinerUnreadyError
+  // distinguishes them, and offline it is still the caller's report, not a verified signature.
+  if (/\bAuthenticatedMinerUnreadyError\b/.test(text)) {
+    add('MINER_SIGNED_UNREADY', 'offers', 'upstream', 'warn', 'likely',
+      'The caller reports that the miner signed a statement that it is not ready',
+      'The input names AuthenticatedMinerUnreadyError, which SDK 0.16.0 raises only after verifying a fresh signed negative readiness response from the pinned miner. FLOP Inspect has not verified that response. The refusal comes before funding.',
       ['Choose another miner or retry this one later. Compare candidates with `flop-inspect offers --probe-miners`.']);
+  } else if (/miner has no valid ready info proof/i.test(text)) {
+    add('MINER_READINESS_UNVERIFIED', 'offers', 'unknown', 'warn', 'unknown',
+      'The miner readiness proof did not verify',
+      'SDK 0.16.0 uses this message both when a readiness proof fails verification and when a miner signs that it is unready. The text alone does not say which, or whether the miner, the transport or a local mismatch caused it. The refusal comes before funding.',
+      ['Retry, then compare candidates with `flop-inspect offers --probe-miners`. Include the exception name to distinguish an authenticated refusal.']);
   }
   if (/requires a flop\.chat-turn\.v2 chat turn|accepts text messages without the developer role only/i.test(text)) {
     add('CHAT_TURN_V2_REQUIRED', 'channel', 'configuration', 'warn', 'confirmed',

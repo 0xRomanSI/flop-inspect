@@ -43,7 +43,7 @@ function settlementFixture() {
 }
 
 test('the census classifies every state and never sums escrow of Closed records', async () => {
-  const result = await checkEscrow({ provider: createFixtureProvider(fixture, { profile }) });
+  const result = await checkEscrow({ profile, provider: createFixtureProvider(fixture, { profile }) });
   const census = result.data.escrowCensus;
   assert.equal(census.coverage.complete, true);
   assert.equal(census.coverage.recordsScanned, 7);
@@ -59,9 +59,15 @@ test('the census classifies every state and never sums escrow of Closed records'
   assert.equal(census.observed.fullAgentRefund.escrowRaw, '3686000000000000000');
   assert.equal(census.observed.deadlineConditionMet.escrowRaw, '3686000000000000000');
   assert.equal(census.lockedEscrowRaw, '7186000000000000000');
-  assert.equal(census.totalsBasis, 'observed_complete');
-  assert.equal(census.observedFloor, null);
+  // FI-02 (v0.7.0): the unrecognized record has an unknown held status, so a complete enumeration's
+  // held sum is a floor and its face escrow is reported apart.
+  assert.equal(census.totalsBasis, 'observed_complete_held_status_unknown_for_some');
+  assert.equal(census.observedFloor.kind, 'deterministic_lower_floor');
+  assert.equal(census.observed.heldStatusUnknown.count, 1);
+  assert.equal(classes.unrecognized.escrowRaw, null);
+  assert.equal(classes.unrecognized.heldStatus, 'unknown');
   assert.equal(census.block.basis, 'finalized_head');
+  assert.equal(census.runtimeGate.status, 'supported');
   assert.deepEqual(census.largestDeadlineMet.map(row => row.recoveryCall),
     ['computeChannel.timeout', 'computeChannel.expire_force_open']);
   assert.ok(result.findings.some(f => f.code === 'ESCROW_CENSUS_COMPLETE'));
@@ -73,7 +79,7 @@ test('the census classifies every state and never sums escrow of Closed records'
 
 test('no statistical extrapolation survives in the census contract', async () => {
   for (const maxRecords of [6, 10_000]) {
-    const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords });
+    const result = await checkEscrow({ profile, provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords });
     const json = JSON.stringify(result, (key, value) => typeof value === 'bigint' ? value.toString() : value);
     for (const banned of ['estimates', 'standardError', 'interval95', 'lower95', 'confidence95', 'unbiased',
       'thresholdRank', 'sampledKeySpaceFraction', 'zeroObservationUpper95Count', 'Statistical estimate', 'uniform sample']) {
@@ -83,7 +89,7 @@ test('no statistical extrapolation survives in the census contract', async () =>
 });
 
 test('settlement, disputes, escalations, extensions and forward channels follow their own release paths', async () => {
-  const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }) });
+  const result = await checkEscrow({ profile, provider: createFixtureProvider(settlementFixture(), { profile }) });
   const { classes, observed } = result.data.escrowCensus;
   // a1: 4 FLOP escrow, 1 FLOP tariff. a2: a 9 FLOP tariff against 4 FLOP escrow is contradictory, never capped.
   assert.equal(classes.settling_finalize_eligible.count, 1);
@@ -155,7 +161,7 @@ test('review counterexample: an unread disputes gate never turns disputed escrow
     data.census = { auxiliary: { disputes: { [id('d9')]: { respondBy: '100', awaiting: 'miner' } } } };
     return data;
   };
-  const run = async data => (await checkEscrow({ provider: createFixtureProvider(data, { profile }) }));
+  const run = async data => (await checkEscrow({ profile, provider: createFixtureProvider(data, { profile }) }));
   const known = await run(base());
   assert.equal(known.data.escrowCensus.observed.disputed.escrowRaw, String(9n * FLOP));
   assert.equal(known.data.escrowCensus.observed.deadlineConditionMet.count, 0);
@@ -193,7 +199,7 @@ test('review counterexample: an unread disputes gate never turns disputed escrow
 
 test('a pinned block is verified by hash and reproduces the census at that block', async () => {
   const data = settlementFixture();
-  const run = options => checkEscrow({ provider: createFixtureProvider(data, { profile }), ...options });
+  const run = options => checkEscrow({ profile, provider: createFixtureProvider(data, { profile }), ...options });
   const pinned = await run({ atBlock: 559500n, atHash: '0x' + '59'.repeat(32) });
   const census = pinned.data.escrowCensus;
   assert.deepEqual([census.block.number, census.block.basis, census.block.hashVerified], ['559500', 'pinned_block', true]);
@@ -212,7 +218,7 @@ test('a pinned block is verified by hash and reproduces the census at that block
 
 test('a wrong hash, an unfinalized block and pruned state are reported distinctly', async () => {
   const data = settlementFixture();
-  const run = options => checkEscrow({ provider: createFixtureProvider(data, { profile }), ...options });
+  const run = options => checkEscrow({ profile, provider: createFixtureProvider(data, { profile }), ...options });
   const mismatch = await run({ atBlock: 559500n, atHash: '0x' + '58'.repeat(32) });
   assert.equal(mismatch.findings[0].code, 'ESCROW_CENSUS_BLOCK_REJECTED');
   assert.equal(mismatch.findings[0].evidence.reason, 'BLOCK_HASH_MISMATCH');
@@ -227,7 +233,7 @@ test('a wrong hash, an unfinalized block and pruned state are reported distinctl
 });
 
 test('a bounded census reports only what it read, with deterministic floors', async () => {
-  const result = await checkEscrow({ provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords: 6 });
+  const result = await checkEscrow({ profile, provider: createFixtureProvider(settlementFixture(), { profile }), maxRecords: 6 });
   const census = result.data.escrowCensus;
   assert.equal(census.coverage.complete, false);
   assert.equal(census.scope, 'bounded_partial_enumeration');
@@ -262,14 +268,15 @@ test('the walk from the offset wraps around the key space and visits every key o
 test('zero eligible channels and the shareable projection are handled', async () => {
   const data = structuredClone(fixture);
   for (const key of Object.keys(data.channels)) if (data.channels[key].state !== 'Closed') delete data.channels[key];
-  const result = await checkEscrow({ provider: createFixtureProvider(data, { profile }) });
+  const result = await checkEscrow({ profile, provider: createFixtureProvider(data, { profile }) });
   assert.equal(result.data.escrowCensus.observed.deadlineConditionMet.count, 0);
   assert.equal(result.data.escrowCensus.lockedEscrowRaw, '0');
   assert.ok(!result.findings.some(f => f.code === 'ESCROW_PAST_DEADLINE_CONDITION'));
   const shared = redactReport({ ...result, recommendations: [] });
   assert.deepEqual(Object.keys(shared.data.escrowCensus).sort(),
     ['actionabilityBasis', 'deadlineConditionMetCount', 'deadlineConditionMetEscrowFlop', 'disputedEscrowFlop', 'finalizedBlock',
-      'fullAgentRefundEscrowFlop', 'lockedEscrowFlop', 'otherUnverifiedEscrowFlop', 'scope', 'settlementTariffGrossFlop', 'totalsBasis']);
+      'fullAgentRefundEscrowFlop', 'heldStatusUnknownCount', 'heldStatusUnknownEscrowFlop', 'lockedEscrowFlop',
+      'otherUnverifiedEscrowFlop', 'runtimeGateStatus', 'scope', 'semanticBasis', 'settlementTariffGrossFlop', 'totalsBasis']);
 });
 
 test('the census reports a read failure instead of empty totals', async () => {

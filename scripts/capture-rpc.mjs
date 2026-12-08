@@ -45,7 +45,7 @@ summary.push({ case: 'wallet', codes: wallet.findings.map(f => f.code) });
 const offers = await checkOffers({ provider, profile, ...REFERENCE_OFFERS, nowMs: capturedAtMs });
 summary.push({ case: 'offers', codes: offers.findings.map(f => f.code), offers: offers.data.offers.length,
   tariffKnown: offers.data.offersSummary.tariffKnown, rows: offers.data.offersSummary.rowsScanned });
-const census = await checkEscrow({ provider, ...REFERENCE_CENSUS });
+const census = await checkEscrow({ provider, profile, ...REFERENCE_CENSUS });
 summary.push({ case: 'escrow', codes: census.findings.map(f => f.code), coverage: census.data.escrowCensus?.coverage });
 
 const meta = {

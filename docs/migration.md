@@ -1,5 +1,46 @@
 # Migration guide
 
+## From v0.6.1 to v0.7.0
+
+v0.7.0 corrects positive results that the evidence did not support. The envelope `flop-inspect/v1`, command names, flags and exit-code meanings are unchanged, but several fields change meaning, so reports carry **`dataContract: 3`**. Check `dataContract === 3` before applying the mappings below; treat `2` as the v0.5.0–v0.6.1 contract.
+
+Outcomes that can change for the same chain state:
+
+| Area | v0.6.1 | v0.7.0 | What to do |
+| --- | --- | --- | --- |
+| `preflight` recovery (FI-01) | A wallet could qualify on whichever recovery call was quoted. | Only the required call counts (`timeout` for the modeled signed-offer open). Without it the candidate is `unresolved` and the run `inconclusive` (exit 0, exit 1 with `--strict`). | Treat `recoveryFee.complete: false` as "affordability unknown". |
+| Unqualified runtime (FI-02) | `channel`, `wallet` and `escrow` classified records on any runtime. | They report raw observations and new warn findings; no `CHANNEL_STUCK_TIMEOUT_ELIGIBLE`, `WALLET_HAS_STUCK_CHANNELS` or `ESCROW_PAST_DEADLINE_CONDITION`. | Read `runtimeGate.status`; only `supported` carries semantic fields. |
+| Unknown held status (FI-02) | Unrecognized records had `held: false` and a complete census stayed `observed_complete`. | `held: null`, excluded from held sums, reported in `observed.heldStatusUnknown`; `totalsBasis: observed_complete_held_status_unknown_for_some` and `observedFloor` set. | Treat held totals as floors unless `totalsBasis` is `observed_complete`. |
+| Closing-block search | Decoded every probed block with the head runtime's types. | Verified layouts only; new `terminalBlockSearch.reason` values `runtime_layout_unqualified`, `closed_before_qualified_history`, `historical_runtime_unavailable`, and `qualifiedFrom`. | An unresolved close can be named with `--at-block`. |
+| Spot price (FI-03) | A catalog price could replace a zero or missing chain price in an `envelope_bound`. | `tariff.kind` can be `refused` (offer blocked, `chainPriceAccepted: false`) or `unknown` with `catalogScenario`. | Never read `catalogScenario` as an escrow bound. |
+| SDK fee ceiling (FI-04) | Compared the median of up to nine samples. | Compares the finalized head; `FEE_SDK_OPEN_CEILING_UNKNOWN` when the head read fails. `FEE_ABOVE_SDK_OPEN_CEILING` confidence is `likely`. | Use `data.feeMultiplier.sdkDefaultOpenAdmission`. |
+| Forward settlement (FI-05) | `paid: true` from the event name. | `paid` from the decoded amount; a non-delivered disposition is `warn`. | Read `terminalProof.disposition` and `paidBasis`. |
+| `diagnose` (FI-07) | Generic readiness text gave `MINER_SIGNED_UNREADY` (confirmed). | `MINER_READINESS_UNVERIFIED` unless the exception name is present; `MINER_SIGNED_UNREADY` and `FEE_MULTIPLIER_CEILING_REFUSED` are `likely`. New `DIRECT_SESSION_TERMINAL_OUTCOME_REPORTED`. | Pass the exception name to keep the distinction. |
+| Unqualified runtime, absent record | `CHANNEL_NOT_FOUND` (confirmed), with a record-retention statement. | `CHANNEL_ABSENT_RUNTIME_NOT_QUALIFIED` (warn, unknown confidence): the observation only. | Treat it as "not established". |
+| Faucet flags | A string such as `"false"` in `funded` or `claimService.indexerReady` counted as not false. | A non-boolean flag is invalid: no `FAUCET_AGENT_LANE_READY`, new `FAUCET_STATUS_FIELD_INVALID`. | Read `fundedFlagState` and `indexerReadyFlagState`. |
+| Exit status | — | Derived from the report actually written; a fallback error report exits 3. | None. |
+| `checkpoint` (FI-08) | Accepted out-of-range numeric fields. | `CHECKPOINT_FIELD_OUT_OF_DOMAIN` (exit 1). | Supply exact u32 and safe-integer values. |
+
+Field changes:
+
+| Field | Change |
+| --- | --- |
+| `data.preflight.recoveryFee` | New `modeledOpening`, `requiredCalls`, `complete`, `missingRequired`, `calls[]` (`call`, `required`, `status`: `quoted`/`unavailable`/`read_failed`, `raw`, `block`) and `observedBlock`. `raw` and `call` now describe the required quote only; `quoted` is kept. |
+| `data.preflight.candidates[].worstCaseBasis` | `scenario_total_plus_required_recovery_quote` (was `…_largest_recovery_quote`). |
+| `data.preflight.defaultClientPolicy` | New: `feeCeiling` (`admitted`/`refused`/`unknown`/`not_checked`), `headMultiplier`, `headBlock`, `ceiling`. |
+| `data.feeMultiplier` | New `head` (`block`, `raw`, `multiplier`, `status`), `sdkDefaultOpenCeilingRaw`, `sdkDefaultOpenAdmission`, `sdkDefaultOpenAdmissionBasis`. With no readable sample on a live run, the object is present with null statistics. |
+| `data.channel.runtimeGateStatus` | New, also in the redacted projection. |
+| `terminalEventRuntimeGate.basis`, `terminalBlockSearch.reason` | The event identity is the runtime that executed the block (`parent_state_runtime`, `genesis_block_runtime`, `decoder_runtime_mismatch`, `execution_runtime_unreadable`). New search reason `decoder_runtime_mismatch`. |
+| JSON Schema | `dataContract` is required. |
+| `data.faucet` (flags) | New `fundedFlag`, `fundedFlagState`, `indexerReadyFlagState`. |
+| `data.channel.runtimeGate`, `data.channel.terminalEventRuntimeGate`, `data.channels.runtimeGate`, `data.escrowCensus.runtimeGate` | New runtime qualification records. |
+| `data.escrowCensus` | New `semanticBasis`, `runtimeGateStatus`, `heldStatusUnknownCount`, `heldStatusUnknownEscrowFlop`, `observed.heldStatusUnknown`, `block.runtimeBasis`; `actionabilityBasis` can be `not_assessed_runtime_unqualified`. The redacted projection keeps all of these qualifiers; class entries with unknown held status carry `faceEscrowRaw` and `heldStatus: unknown`. New class `runtime_unqualified`. |
+| `data.terminalProof` | New `paidBasis`, `disposition`, `refundedRaw`, `minerPaidRaw`, `burnedRaw`, `minerSlashedRaw`, `agentVoucherMintRaw`, `deliveredGn`, `buyerDamagesRaw`. `refundedFlop` has 18 decimals (was 6). `paid` can be `null`. |
+| `data.offers[]` | New `chainPriceAccepted`, `tariff.priceResolution`, `tariff.catalogScenario`; `tariff.kind` can be `refused`. `offersSummary.runtimeGate` adds `specName`, `specNameMatches`, `layoutQualified` and the failed and unknown checks. |
+| `data.faucet` | New `staleFlag`, `staleFlagState`. `live`, `rawReady`, `indexerReady` are booleans or null; numeric fields are decimal strings or null; `httpHealthStatus` is an HTTP status or null. |
+| `data.checkpoint.fields` | Present when `CHECKPOINT_FIELD_OUT_OF_DOMAIN` is reported. |
+| New finding codes | `CHANNEL_RUNTIME_NOT_QUALIFIED`, `CHANNEL_TERMINAL_EVENT_NOT_INTERPRETED`, `WALLET_CHANNELS_RUNTIME_NOT_QUALIFIED`, `ESCROW_RUNTIME_NOT_QUALIFIED`, `FEE_SDK_OPEN_CEILING_UNKNOWN`, `MINER_READINESS_UNVERIFIED`, `DIRECT_SESSION_TERMINAL_OUTCOME_REPORTED`, `CHECKPOINT_FIELD_OUT_OF_DOMAIN`, `CHANNEL_ABSENT_RUNTIME_NOT_QUALIFIED`, `FAUCET_STATUS_FIELD_INVALID` (all warn except `CHECKPOINT_FIELD_OUT_OF_DOMAIN`, fail). |
+
 ## From v0.6.0 to v0.6.1
 
 v0.6.1 adds support for runtime `1014049`. The envelope, `dataContract: 2`, command names, flags and exit codes are unchanged, and new fields are additive.

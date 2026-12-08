@@ -319,8 +319,8 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       checkpoint: () => verifyCheckpointEvidence(artifact, anchor, profile) };
     const result = await verification[command]();
     const report = buildReport({ command, schema, network: profile.network, sourceMode: 'offline', ...result });
-    emitReport(report, outputMode, reportFormat);
-    return exitCodeForReport(report, { strict: flags.strict });
+    // The exit status follows the report actually emitted, which can be the fixed fallback report.
+    return exitCodeForReport(emitReport(report, outputMode, reportFormat), { strict: flags.strict });
   }
 
   if (command === 'diagnose') {
@@ -339,8 +339,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       sourceMode: 'offline',
       ...result,
     });
-    emitReport(report, outputMode, reportFormat);
-    return exitCodeForReport(report, { strict: Boolean(flags.strict) });
+    return exitCodeForReport(emitReport(report, outputMode, reportFormat), { strict: Boolean(flags.strict) });
   }
 
   // Build live or fixture provider
@@ -392,7 +391,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
       ]);
       const preflight = await assessPreflight({ provider, address: command === 'preflight' ? address : null,
         offers: offers.data.offers, budgetFlop: flags.budget ?? null, networkFindings: network.findings,
-        runtimeGate: offers.data.offersSummary?.runtimeGate ?? null });
+        runtimeGate: offers.data.offersSummary?.runtimeGate ?? null, feeMultiplier: network.data.feeMultiplier ?? null });
       result = mergeCheckOutputs([network, offers, preflight]);
     } else if (command === 'check') {
       const checks = [['network', () => networkCheck()], ['faucet', faucetCheck],
@@ -407,7 +406,7 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     } else {
       const actions = { network: () => networkCheck({ light: flags.light }),
         runtime: runtimeCheck, faucet: faucetCheck, offers: offerCheck, wallet: walletCheck, channel: channelCheck,
-        escrow: () => checkEscrow({ provider, maxRecords, atBlock, atHash }) };
+        escrow: () => checkEscrow({ provider, profile, maxRecords, atBlock, atHash }) };
       result = await actions[command]();
     }
 
@@ -429,18 +428,33 @@ export async function runCli(argv, { stdout = process.stdout, stderr = process.s
     await provider.close();
   }
 
-  emitReport(report, outputMode, reportFormat);
-  return exitCodeForReport(report, { strict: Boolean(flags.strict) });
+  return exitCodeForReport(emitReport(report, outputMode, reportFormat), { strict: Boolean(flags.strict) });
 }
 
 function emitReport(report, outputMode, { noColor, redact, stdout }) {
-  if (redact) report = redactReport(report);
-  if (outputMode === 'agent') {
-    stdout.write(`${canonicalJson(report, false)}\n`);
-  } else if (outputMode === 'json') {
-    stdout.write(`${canonicalJson(report, true)}\n`);
-  } else {
-    const color = Boolean(stdout.isTTY && !noColor && !process.env.NO_COLOR);
-    stdout.write(`${renderHumanReport(report, { color })}\n`);
+  // The output boundary is inside the diagnostic error path: a report that cannot be redacted,
+  // serialized or rendered is replaced by a fixed error report instead of an unhandled exception. The
+  // caller derives the exit status from the returned report, the one actually written.
+  let text;
+  let emitted = report;
+  try {
+    if (redact) emitted = redactReport(report);
+    const color = outputMode === 'human' && Boolean(stdout.isTTY && !noColor && !process.env.NO_COLOR);
+    text = renderOutput(emitted, outputMode, color);
+  } catch {
+    const fallback = buildReport({ command: report?.command ?? 'check', schema: report?.schema ?? SCHEMA_VERSION,
+      network: report?.network ?? 'testnet', sourceMode: report?.sourceMode ?? 'offline', checkedAt: null,
+      errors: [{ source: 'output', fatal: true, origin: 'local_implementation',
+        message: 'The report could not be serialized. Report the command and release version.' }] });
+    emitted = redact ? redactReport(fallback) : fallback;
+    text = renderOutput(emitted, outputMode, false);
   }
+  stdout.write(`${text}\n`);
+  return emitted;
+}
+
+function renderOutput(report, outputMode, color) {
+  if (outputMode === 'agent') return canonicalJson(report, false);
+  if (outputMode === 'json') return canonicalJson(report, true);
+  return renderHumanReport(report, { color });
 }

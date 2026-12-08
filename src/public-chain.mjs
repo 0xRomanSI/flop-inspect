@@ -75,8 +75,12 @@ export async function readPublicFees(rpc, finalizedNumber, finalizedHash) {
   }));
   const samples = reads.flatMap(read => read.status === 'fulfilled' && read.value !== null ? [read.value] : []);
   const sorted = [...samples].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  // heights[0] is the finalized head. Its value is the observation the SDK's pre-open check compares;
+  // the median only describes recent congestion.
+  const headRead = reads[0];
+  const head = { block: finalizedNumber, raw: headRead?.status === 'fulfilled' ? headRead.value ?? null : null };
   return { samples, requestedSamples: heights.length, min: sorted[0] ?? null,
-    median: sorted[sorted.length >> 1] ?? null, max: sorted.at(-1) ?? null };
+    median: sorted[sorted.length >> 1] ?? null, max: sorted.at(-1) ?? null, head };
 }
 
 export const FEE_HISTORY_MAX_HOURS = 168;

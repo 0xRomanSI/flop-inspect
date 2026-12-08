@@ -1,4 +1,12 @@
 // Human-readable terminal report renderer with optional ANSI colors.
+//
+// Output boundary: every value written to the terminal is passed through sanitizeText first, whatever
+// check produced it, so control characters, ANSI sequences and bidirectional overrides from external
+// services never reach the terminal. Colors are added only after sanitization.
+
+import { sanitizeText } from './format.mjs';
+
+const t = (value, max = 4000) => sanitizeText(value, max);
 
 const COLORS = {
   reset: '\x1b[0m',
@@ -11,7 +19,7 @@ const COLORS = {
 };
 
 function badge(severity, colorize) {
-  const label = severity.toUpperCase().padEnd(4, ' ');
+  const label = t(severity, 8).toUpperCase().padEnd(4, ' ');
   if (!colorize) return `[${label}]`;
   const color =
     severity === 'fail' ? COLORS.red :
@@ -22,7 +30,7 @@ function badge(severity, colorize) {
 }
 
 function verdictBadge(verdict, colorize) {
-  const upper = verdict.toUpperCase();
+  const upper = t(verdict, 16).toUpperCase();
   if (!colorize) return upper;
   const color =
     verdict === 'blocked' || verdict === 'error' ? COLORS.red :
@@ -34,11 +42,11 @@ function verdictBadge(verdict, colorize) {
 export function renderHumanReport(report, { color = true } = {}) {
   const lines = [];
   lines.push(
-    `flop-inspect (${report.command} | ${report.network} | ${report.sourceMode}) -> ${verdictBadge(report.verdict, color)}`
+    `flop-inspect (${t(report.command, 40)} | ${t(report.network, 40)} | ${t(report.sourceMode, 40)}) -> ${verdictBadge(report.verdict, color)}`
   );
-  lines.push(`Checked: ${report.checkedAt ?? 'redacted'}  |  Read-only: yes  |  Keyless: yes`);
+  lines.push(`Checked: ${t(report.checkedAt ?? 'redacted', 60)}  |  Read-only: yes  |  Keyless: yes`);
 
-  lines.push(`Fingerprint: ${report.fingerprint}`);
+  lines.push(`Fingerprint: ${t(report.fingerprint, 64)}`);
   if (report.redacted) lines.push('Shareable report with identifying details omitted.');
 
   const summaryBits = [];
@@ -48,7 +56,8 @@ export function renderHumanReport(report, { color = true } = {}) {
     summaryBits.push(`Runtime: ${d.chain.specName}/${d.chain.specVersion}`);
   }
   if (d.feeMultiplier) {
-    summaryBits.push(`Fees: ${d.feeMultiplier.median}x (${d.feeMultiplier.min}x-${d.feeMultiplier.max}x)`);
+    summaryBits.push(d.feeMultiplier.median === null ? 'Fees: unavailable'
+      : `Fees: ${d.feeMultiplier.median}x (${d.feeMultiplier.min}x-${d.feeMultiplier.max}x)${d.feeMultiplier.head?.multiplier ? `, head ${d.feeMultiplier.head.multiplier}x` : ''}`);
   }
   if (d.feeHistory) {
     summaryBits.push(`Fee history (${d.feeHistory.hours} h, ${d.feeHistory.readable} samples): ${d.feeHistory.min}x-${d.feeHistory.max}x, median ${d.feeHistory.median}x`);
@@ -72,15 +81,15 @@ export function renderHumanReport(report, { color = true } = {}) {
   }
   if (summaryBits.length) {
     lines.push('');
-    for (const bit of summaryBits) lines.push(`  ${bit}`);
+    for (const bit of summaryBits) lines.push(`  ${t(bit, 400)}`);
   }
 
   if (report.findings?.length) {
     lines.push('');
     lines.push('Findings:');
     for (const item of report.findings) {
-      lines.push(`  ${badge(item.severity, color)} (${item.confidence}) ${item.code}: ${item.title}`);
-      if (item.summary) lines.push(`         ${item.summary}`);
+      lines.push(`  ${badge(item.severity, color)} (${t(item.confidence, 16)}) ${t(item.code, 80)}: ${t(item.title, 400)}`);
+      if (item.summary) lines.push(`         ${t(item.summary)}`);
     }
   }
 
@@ -88,7 +97,7 @@ export function renderHumanReport(report, { color = true } = {}) {
     lines.push('');
     lines.push('Recommendations:');
     report.recommendations.forEach((rec, index) => {
-      lines.push(`  ${index + 1}. ${rec}`);
+      lines.push(`  ${index + 1}. ${t(rec, 1000)}`);
     });
   }
 
@@ -96,7 +105,7 @@ export function renderHumanReport(report, { color = true } = {}) {
     lines.push('');
     lines.push('Source errors:');
     for (const err of report.errors) {
-      lines.push(`  - [${err.source}] ${err.message}`);
+      lines.push(`  - [${t(err.source, 40)}] ${t(err.message, 1000)}`);
     }
   }
 

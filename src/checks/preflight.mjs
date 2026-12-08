@@ -9,13 +9,16 @@
 // illustrative opening-fee quote. Neither is a guarantee for a later signed transaction, and no status
 // or exit code of this command authorizes spending.
 //
-// Recovery: a channel the miner never serves is returned only by a recovery call (`timeout` or
-// `expireForceOpen`) that the agent pays while the escrow is still held. A wallet that can open but not
-// recover can lock its escrow, so in wallet mode a candidate whose total plus the larger recovery quote
-// exceeds the wallet is rejected, and one whose recovery cannot be quoted stays unresolved rather than
-// qualified. The quote is taken at the current fee multiplier; recovery becomes possible only after the
-// channel's deadline, when fees can be higher. The budget still compares the opening total only:
-// recovery is spent only on failure.
+// Recovery: a channel the miner never serves is returned only by a recovery call that the agent pays
+// while the escrow is still held. The modeled opening is a signed-offer open
+// (`openChannelWithOffer` / `openChannelWithProfiledOffer`, SDK 0.16.0 `offerOpenCall`), which creates
+// the channel in `Open`; its unserved-path recovery is `computeChannel.timeout`. `expireForceOpen`
+// recovers a force-opened channel in `PendingAck`, a different opening that is not modeled, so its quote
+// is informative only and never stands in for the timeout quote. A wallet that can open but not recover
+// can lock its escrow, so in wallet mode a candidate whose total plus the required recovery quote
+// exceeds the wallet is rejected, and one whose required quote is unknown stays unresolved. The quote is
+// taken at the current fee multiplier; recovery becomes possible only after the channel's deadline, when
+// fees can be higher. The budget still compares the opening total only: recovery is spent only on failure.
 
 import { finding } from '../model.mjs';
 import { formatFlop, toPlanck } from '../format.mjs';
@@ -26,17 +29,43 @@ const MAX_CANDIDATES = 12;
 // Recovery calls are weighed by call, not by channel state, so a zero channel ID suffices for a quote.
 const QUOTE_CHANNEL = '0x' + '00'.repeat(32);
 const RECOVERY_CALLS = ['timeout', 'expire_force_open'];
+/** Recovery calls required by the modeled opening, keyed by the opening call kind. */
+export const REQUIRED_RECOVERY = Object.freeze({ signed_offer_open: Object.freeze(['timeout']) });
+const MODELED_OPENING = 'signed_offer_open';
 const SHARE_SCALE = 1_000_000n;
 
-/** The larger illustrative fee of the two recovery calls, or null when neither could be quoted. */
-export async function quoteRecoveryFee(provider) {
-  if (typeof provider?.getFeeQuote !== 'function') return { raw: null, call: null, quoted: [] };
-  const reads = await Promise.allSettled(RECOVERY_CALLS.map(kind => provider.getFeeQuote(kind, QUOTE_CHANNEL)));
-  const quoted = reads.flatMap((read, index) => read.status === 'fulfilled' && read.value != null
-    ? [{ call: RECOVERY_CALLS[index], raw: BigInt(read.value) }] : []);
-  const top = quoted.reduce((max, row) => max === null || row.raw > max.raw ? row : max, null);
-  return { raw: top?.raw ?? null, call: top?.call ?? null,
-    quoted: quoted.map(row => ({ call: row.call, raw: row.raw.toString() })) };
+/**
+ * Quote every recovery call, keeping each read's status, and price the recovery the modeled opening
+ * requires. `raw` is the largest required quote, and null when any required quote is unknown: a quote
+ * for another call never substitutes for it.
+ */
+export async function quoteRecoveryFee(provider, { opening = MODELED_OPENING } = {}) {
+  const required = REQUIRED_RECOVERY[opening] ?? RECOVERY_CALLS;
+  let block = null;
+  try {
+    const snap = await provider?.getDeepSnapshot?.();
+    if (snap?.finalizedNumber !== undefined && snap?.finalizedNumber !== null) block = String(snap.finalizedNumber);
+  } catch { /* the observation block stays unknown */ }
+  const reads = typeof provider?.getFeeQuote === 'function'
+    ? await Promise.allSettled(RECOVERY_CALLS.map(kind => provider.getFeeQuote(kind, QUOTE_CHANNEL)))
+    : RECOVERY_CALLS.map(() => ({ status: 'rejected' }));
+  const calls = RECOVERY_CALLS.map((call, index) => {
+    const read = reads[index];
+    const ok = read.status === 'fulfilled' && read.value !== null && read.value !== undefined;
+    return { call, required: required.includes(call),
+      status: ok ? 'quoted' : read.status === 'fulfilled' ? 'unavailable' : 'read_failed',
+      raw: ok ? BigInt(read.value) : null, block: ok ? block : null };
+  });
+  const needed = calls.filter(row => row.required);
+  const complete = needed.length > 0 && needed.every(row => row.raw !== null);
+  const top = complete ? needed.reduce((max, row) => max === null || row.raw > max.raw ? row : max, null) : null;
+  return {
+    raw: top?.raw ?? null, call: top?.call ?? null, opening, requiredCalls: [...required], complete, block,
+    missingRequired: needed.filter(row => row.raw === null).map(row => row.call),
+    calls: calls.map(row => ({ ...row, raw: row.raw === null ? null : row.raw.toString() })),
+    // Kept for v0.6.x readers: the calls that returned a quote.
+    quoted: calls.filter(row => row.raw !== null).map(row => ({ call: row.call, raw: row.raw.toString() })),
+  };
 }
 
 /** Escrow as a share of escrow plus opening fee, six decimals. Only settled escrow can earn vouchers. */
@@ -46,7 +75,8 @@ export function escrowShare(escrow, total) {
   return `${scaled / SHARE_SCALE}.${String(scaled % SHARE_SCALE).padStart(6, '0')}`;
 }
 
-export async function assessPreflight({ provider, address = null, offers = [], budgetFlop = null, networkFindings = [], runtimeGate = null }) {
+export async function assessPreflight({ provider, address = null, offers = [], budgetFlop = null, networkFindings = [], runtimeGate = null,
+  feeMultiplier = null }) {
   const mode = address ? 'wallet' : 'estimate';
   const budget = budgetFlop == null ? null : toPlanck(budgetFlop);
   const errors = [];
@@ -126,7 +156,7 @@ export async function assessPreflight({ provider, address = null, offers = [], b
       escrowShareOfTotal: escrowShare(escrow, total),
       recoveryFeeRaw: recovery.raw?.toString() ?? null, recoveryFeeKind: recovery.raw === null ? 'unknown' : 'illustrative_quote',
       worstCaseRaw: worstCase?.toString() ?? null, worstCaseFlop: worstCase === null ? null : formatFlop(worstCase, 6),
-      worstCaseBasis: worstCase === null ? null : 'scenario_total_plus_largest_recovery_quote',
+      worstCaseBasis: worstCase === null ? null : 'scenario_total_plus_required_recovery_quote',
       walletCanCover, walletCanRecover, walletShortfallBasis, budgetCanCover, budgetShortfallBasis, serviceReadiness: offer.serviceReadiness,
       // rejected: at least one definitive failure; qualified: complete and covered; unresolved: neither.
       verdict: rejectedBy.length ? 'rejected' : qualified ? 'qualified' : 'unresolved', rejectedBy,
@@ -173,8 +203,8 @@ export async function assessPreflight({ provider, address = null, offers = [], b
   const breakdown = `${candidates.length} candidate(s): ${qualified.length} qualified, ${rejected.length} rejected` +
     `${rejected.length ? ` (admission ${rejections.admission}, wallet ${rejections.wallet}, recovery ${rejections.recovery}, budget ${rejections.budget}; a candidate can fail several)` : ''}, ${unresolved.length} unresolved.`;
   const recoveryText = recovery.raw === null
-    ? `Recovery fees could not be quoted${mode === 'wallet' ? ', so no candidate can qualify' : ' and are not included'}.`
-    : `Recovering a failed session costs about ${formatFlop(recovery.raw, 6)} FLOP more for ${recovery.call === 'timeout' ? 'timeout' : 'expireForceOpen'} (illustrative quote at the current fee multiplier${mode === 'wallet' ? ', included in the wallet check' : ''}); recovery is possible only after the channel's deadline, when fees can be higher.`;
+    ? `The required recovery fee (${recovery.missingRequired.join(', ') || 'timeout'}) could not be quoted${mode === 'wallet' ? ', so no candidate can qualify' : ' and is not included'}; a quote for another recovery call does not substitute for it.`
+    : `Recovering a failed signed-offer session costs about ${formatFlop(recovery.raw, 6)} FLOP more for ${recovery.call === 'timeout' ? 'timeout' : 'expireForceOpen'} (illustrative quote at finalized block ${recovery.block ?? 'unknown'} and the current fee multiplier${mode === 'wallet' ? ', included in the wallet check' : ''}); recovery is possible only after the channel's deadline, when fees can be higher.`;
   const missing = [
     ...(unresolved.some(row => row.admission !== 'passes_sampled_chain_checks') ? ['sampled admission'] : []),
     ...(unresolved.some(row => !row.tariffEstimateAvailable) ? ['the tariff bound'] : []),
@@ -183,6 +213,18 @@ export async function assessPreflight({ provider, address = null, offers = [], b
     ...(mode === 'wallet' && unresolved.some(row => row.walletCanCover === true && row.walletCanRecover === null) ? ['the recovery fee quote'] : []),
     ...(budget !== null && unresolved.some(row => row.budgetCanCover === null) ? ['budget coverage'] : []),
   ];
+  // Default client policy is reported apart from affordability: a scenario can fit the wallet while the
+  // SDK's default fee ceiling would refuse the open, and the reverse.
+  const feePolicy = feeMultiplier?.sdkDefaultOpenAdmission ?? 'unknown';
+  const defaultClientPolicy = {
+    feeCeiling: feePolicy,
+    headMultiplier: feeMultiplier?.head?.multiplier ?? null, headBlock: feeMultiplier?.head?.block ?? null,
+    ceiling: feeMultiplier?.sdkDefaultOpenCeiling ?? null,
+    basis: 'finalized head multiplier against the default @flop-labs/sdk 0.16.0 ceiling for the finalized runtime',
+  };
+  const policyText = feePolicy === 'refused'
+    ? ` With its default fee ceiling (${defaultClientPolicy.ceiling}x), the SDK would refuse this open now: the finalized head multiplier is ${defaultClientPolicy.headMultiplier}x.`
+    : feePolicy === 'unknown' ? ' Whether the default SDK fee ceiling would admit the open is unknown.' : '';
   const spec = {
     blocked: ['PREFLIGHT_BLOCKED', 'fail', 'likely', 'Paid inference preflight found a blocking condition',
       `Blocking: ${blockReasons.join(', ')}. ${chainBlocked ? '' : breakdown}`],
@@ -201,7 +243,7 @@ export async function assessPreflight({ provider, address = null, offers = [], b
     origin: status === 'blocked' ? (runtimeUnsupported ? 'compatibility'
       : !chainBlocked && rejections.admission === 0 ? 'configuration' : 'unknown')
       : status === 'inconclusive' ? 'unknown' : null,
-    summary: `${spec[4]} ${recoveryText} Settlement fees, endpoint admission, available capacity and delivery remain separate.`,
+    summary: `${spec[4]} ${recoveryText}${status === 'blocked' ? '' : policyText} Settlement fees, endpoint admission, available capacity and delivery remain separate.`,
     evidence: { candidates: candidates.length, qualified: qualified.length, rejected: rejected.length,
       unresolved: unresolved.length, rejections },
     recommendations: status === 'inconclusive'
@@ -237,12 +279,14 @@ export async function assessPreflight({ provider, address = null, offers = [], b
       spendAuthorization: 'none',
       runtimeGate: runtimeGate ?? null,
       spendableRaw: wallet?.spendable?.toString() ?? null, existentialDepositRaw: deposit?.toString() ?? null,
-      chainBlocked, blockReasons, feeCongestion: congestion,
+      chainBlocked, blockReasons, feeCongestion: congestion, defaultClientPolicy,
       candidateCount: candidates.length, qualifiedCount: qualified.length, rejectedCount: rejected.length,
       unresolvedCount: unresolved.length, rejections,
       cheapestTotalRaw: cheapest?.totalRaw ?? null, cheapestTotalKind: cheapest?.totalKind ?? null,
       cheapestWorstCaseRaw: cheapest?.worstCaseRaw ?? null,
       recoveryFee: { raw: recovery.raw?.toString() ?? null, call: recovery.call, quoted: recovery.quoted,
+        modeledOpening: recovery.opening, requiredCalls: recovery.requiredCalls, complete: recovery.complete,
+        missingRequired: recovery.missingRequired, calls: recovery.calls, observedBlock: recovery.block,
         kind: recovery.raw === null ? 'unknown' : 'illustrative_quote', basis: recovery.raw === null ? null : 'current_fee_multiplier', includedInWalletCheck: mode === 'wallet' && recovery.raw !== null },
       // Describes the scenario totals, which never contain recovery; worstCaseRaw adds the recovery quote.
       excludes: ['settlement_fees', 'recovery_fees', 'multi_turn_sessions', 'endpoint_admission', 'capacity'],

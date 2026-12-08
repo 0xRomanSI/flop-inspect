@@ -89,7 +89,7 @@ const census = escrow.data.escrowCensus;
 assert.equal(census?.evidenceBasis, 'rpc_observation');
 assert.match(census.finalizedBlock, /^\d+$/);
 assert.ok(census.coverage.recordsScanned <= maxRecords, 'Census read past --max-records');
-assert.equal(escrow.dataContract, 2);
+assert.equal(escrow.dataContract, 3);
 assert.equal(census.totalsBasis, census.coverage.complete ? 'observed_complete' : 'observed_partial');
 assert.equal(census.coverage.method, 'deterministic_bounded_enumeration');
 assert.equal(census.estimates, undefined, 'v0.5.0 reports no extrapolation');
@@ -103,6 +103,14 @@ assert.ok(BigInt(census.observed.fullAgentRefund.escrowRaw) <= met, 'Full-refund
 assert.ok(Object.values(census.auxiliaryMaps).every(map => ['complete', 'truncated', 'unavailable', 'failed'].includes(map.status)));
 assert.ok(escrow.findings.some(f => f.code === (census.coverage.complete ? 'ESCROW_CENSUS_COMPLETE' : 'ESCROW_CENSUS_PARTIAL')));
 assert.ok(!escrow.findings.some(f => f.code === 'ESCROW_STATE_UNRECOGNIZED'), 'Unknown ComputeChannel state in live data');
+// v0.7.0: semantic census fields only under a runtime qualified at the census block.
+assert.equal(census.runtimeGate?.status, 'supported', `Census runtime not qualified: ${JSON.stringify(census.runtimeGate)}`);
+assert.equal(census.semanticBasis, 'qualified_runtime_at_census_block');
+assert.equal(census.observed.heldStatusUnknown.count, 0, 'Live census records with unknown held status');
+const fee = report.data.feeMultiplier;
+assert.ok(fee?.head?.block, 'No finalized head fee observation');
+assert.ok(['admitted', 'refused', 'unknown'].includes(fee.sdkDefaultOpenAdmission), `Unexpected fee policy ${fee?.sdkDefaultOpenAdmission}`);
+assert.ok(['admitted', 'refused', 'unknown'].includes(pre.defaultClientPolicy?.feeCeiling));
 
 console.log(`${network}: finalized runtime ${report.data.runtime.specVersion}, fee, faucet, wallet, campaign, channel, estimate and escrow reads passed`);
 console.log(`Estimate: ${pre.status}${pre.cheapestTotalKind ? ` (${pre.cheapestTotalKind})` : ''}. Escrow census: ${census.coverage.recordsScanned} records at block ${census.finalizedBlock}, ${census.totalsBasis}.`);

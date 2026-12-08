@@ -5,7 +5,7 @@
 // or `unknown` (the map was unavailable, truncated or a read failed). An unknown gate that could
 // change the outcome never counts as absence: the record lands in `gates_unverified` instead.
 //
-// Deadline conditions evaluated at B (runtimes 1014047 and 1014049, @flop-labs/sdk 0.16.0; the warm-pool and
+// Deadline conditions evaluated at B (runtimes 1014042, 1014047 and 1014049, @flop-labs/sdk 0.16.0; the warm-pool and
 // direct-session refund rules below are unchanged from SDK 0.15.0):
 //   timeout                   B >  openedAt + maxDuration  SDK compute-channel/warm-pool oldChannelAction and
 //                                                         direct-session refund loop
@@ -60,7 +60,10 @@ export const CLASSES = {
   gates_unverified: { held: true, bucket: 'other_unverified', call: null, rule: null,
     release: 'a dispute, escalation or other gate could not be read, so no release path is asserted' },
   closed: { held: false, bucket: 'closed', call: null, rule: null, release: 'already released' },
-  unrecognized: { held: false, bucket: 'unclassified', call: null, rule: null, release: 'unknown' },
+  // held: null means the held status is unknown. Such a record is never summed as held or as released.
+  unrecognized: { held: null, bucket: 'unclassified', call: null, rule: null, release: 'unknown' },
+  runtime_unqualified: { held: null, bucket: 'unqualified', call: null, rule: null,
+    release: 'not interpreted: the runtime at this block is not qualified for channel classification' },
 };
 
 export const BUCKETS = ['full_agent_refund', 'settlement_payable', 'disputed', 'other_unverified', 'locked_not_actionable'];
@@ -68,6 +71,23 @@ export const BUCKETS = ['full_agent_refund', 'settlement_payable', 'disputed', '
 export const DEADLINE_MET_BUCKETS = ['full_agent_refund', 'settlement_payable'];
 
 const UNKNOWN = { status: 'unknown', reason: 'not_read' };
+
+/**
+ * Classify one record only when the runtime at block `B` is qualified for channel classification
+ * (see ../runtime-gate.mjs). Otherwise the record is `runtime_unqualified`: its raw state and escrow
+ * remain observable, but no deadline condition, recovery call, bucket or held status is asserted.
+ * Every command interprets records through this function; `classifyChannel` is the bare rule set.
+ */
+export function classifyQualified(row, B, gates, runtimeGate) {
+  if (runtimeGate?.status !== 'supported') {
+    const spec = CLASSES.runtime_unqualified;
+    return { cls: 'runtime_unqualified', bucket: spec.bucket, held: spec.held, recoveryCall: null, deadline: null,
+      deadlineRule: null, deadlineRuleSource: null, deadlineConditionMet: null,
+      gateStatus: Object.fromEntries(GATES.map(name => [name, gates?.[name]?.status ?? 'unknown'])),
+      unverifiedGates: [], provisionalClass: null, runtimeGateStatus: runtimeGate?.status ?? 'unknown' };
+  }
+  return classifyChannel(row, B, gates);
+}
 
 /**
  * Classify one record at block `B`. `gates` maps a gate name to `{ status: 'present', value }`,

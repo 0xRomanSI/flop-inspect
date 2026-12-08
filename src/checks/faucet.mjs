@@ -24,6 +24,12 @@ export function isSponsorOnlyFundingGap(funding) {
   return lanes.some(lane => lane && typeof lane === 'object' && SPONSOR_EXHAUSTED_STATES.has(lane.status));
 }
 
+// Remote values are typed before they are stored or rendered. A value of the wrong type becomes a
+// typed unknown, never the original structure or text.
+const bool = value => typeof value === 'boolean' ? value : null;
+const fieldState = value => value === undefined ? 'missing' : typeof value === 'boolean' ? 'valid' : 'invalid';
+const httpStatus = value => Number.isSafeInteger(value) && value >= 100 && value <= 599 ? value : null;
+
 export async function checkFaucet({ provider, profile, address = null, now = Date.now() }) {
   const findings = [];
   const errors = [];
@@ -119,22 +125,33 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
   const deps = health.dependencies && typeof health.dependencies === 'object' ? health.dependencies : {};
   const failing = Object.entries(deps)
     .filter(([, dep]) => dep && typeof dep === 'object' && dep.ok === false)
-    .map(([name]) => sanitizeText(name, 40))
-    .sort();
+    .map(([name]) => /^[A-Za-z0-9_.-]{1,40}$/.test(name) ? name : 'unnamed_dependency')
+    .sort()
+    .slice(0, 32);
   const signingHeld = health.signing?.held === true || deps.signing?.held === true;
   const sponsorOnlyGap = failing.length === 1 && failing[0] === 'funding' && isSponsorOnlyFundingGap(deps.funding);
-  const laneStatus = sanitizeText(faucetLimits.status, 40) || 'unknown';
+  const laneStatus = typeof faucetLimits.status === 'string' && /^[a-z0-9_-]{1,40}$/i.test(faucetLimits.status)
+    ? faucetLimits.status : 'unknown';
   const healthReady = healthRes.status === 200 && health.live === true && health.ready === true && !failing.length && !signingHeld;
-  const agentLaneReady = signerMatches && faucetLimits.funded !== false && limits.claimService?.indexerReady !== false && (healthReady || (healthRes.status === 200 && health.live === true && !signingHeld && sponsorOnlyGap))
+  // A present flag of the wrong type is unknown: it never counts as "not false". Readiness needs a
+  // valid or absent funded/indexerReady flag, and an explicit false still blocks it.
+  const fundedState = fieldState(faucetLimits.funded);
+  const indexerState = fieldState(limits.claimService?.indexerReady);
+  const flagsValid = fundedState !== 'invalid' && indexerState !== 'invalid';
+  const agentLaneReady = flagsValid && signerMatches && faucetLimits.funded !== false && limits.claimService?.indexerReady !== false && (healthReady || (healthRes.status === 200 && health.live === true && !signingHeld && sponsorOnlyGap))
     && laneStatus === 'open' && fresh;
 
-  const numberOrNull = value => /^\d{1,30}(?:\.\d{1,18})?$/.test(String(value)) ? value : null;
+  // Only a scalar decimal is kept; arrays and objects that stringify to digits are rejected.
+  const numberOrNull = value => (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) &&
+    /^\d{1,30}(?:\.\d{1,18})?$/.test(String(value)) ? String(value) : null;
   data.faucet = {
     url: base,
-    httpHealthStatus: healthRes.status,
+    httpHealthStatus: httpStatus(healthRes.status),
     status: laneStatus,
-    live: health.live ?? null,
-    rawReady: health.ready ?? null,
+    live: bool(health.live),
+    rawReady: bool(health.ready),
+    staleFlag: bool(limits.stale),
+    staleFlagState: fieldState(limits.stale),
     agentLaneReady,
     sponsorOnlyGap,
     failingDependencies: failing,
@@ -142,7 +159,10 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
     signerMatches,
     pendingGrants: numberOrNull(faucetLimits.pendingGrants),
     minimumRefillSpendFlop: numberOrNull(agentLimits.minimumRefillSpendFlop),
-    indexerReady: limits.claimService?.indexerReady === false ? false : deps.indexer?.ok ?? null,
+    indexerReady: limits.claimService?.indexerReady === false ? false : bool(deps.indexer?.ok),
+    fundedFlag: bool(faucetLimits.funded),
+    fundedFlagState: fundedState,
+    indexerReadyFlagState: indexerState,
     remainingDailyFlop: numberOrNull(faucetLimits.dailyCap?.remainingFlop),
     fresh,
     ageSeconds,
@@ -185,7 +205,7 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       severity: 'fail',
       confidence: 'confirmed',
       title: 'Faucet health check failing',
-      summary: `Faucet /health returned HTTP ${healthRes.status} (live=${health.live === true}, ready=${health.ready === true}, failing=${failing.join(',') || 'none'}).`,
+      summary: `Faucet /health returned HTTP ${httpStatus(healthRes.status) ?? 'unknown'} (live=${health.live === true}, ready=${health.ready === true}, failing=${failing.join(',') || 'none'}).`,
       evidence: data.faucet,
       recommendations: ['Wait for failing faucet dependencies to recover before claiming.'],
     }));
@@ -211,8 +231,10 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       severity: 'warn',
       confidence: 'confirmed',
       title: 'Faucet /limits status snapshot is stale',
-      summary: `Faucet /limits reports stale=${limits.stale} (asOf age ${ageSeconds ?? 'unknown'}s).`,
-      evidence: { stale: limits.stale ?? null, ageSeconds },
+      summary: fieldState(limits.stale) === 'valid'
+        ? `Faucet /limits reports stale=${limits.stale} (asOf age ${ageSeconds ?? 'unknown'}s).`
+        : `Faucet /limits has a ${fieldState(limits.stale)} stale field, so freshness is unknown (asOf age ${ageSeconds ?? 'unknown'}s).`,
+      evidence: { stale: bool(limits.stale), staleFlagState: fieldState(limits.stale), ageSeconds },
       recommendations: ['Re-check /limits before deciding whether a claim is safe to submit.'],
     }));
   }
@@ -226,6 +248,16 @@ export async function checkFaucet({ provider, profile, address = null, now = Dat
       title: 'Faucet agent lane is open and healthy',
       summary: `The public status is open and fresh. The service decides address eligibility and queue admission when it receives a claim.`,
       evidence: data.faucet,
+    }));
+  }
+
+  if (!flagsValid) {
+    findings.push(finding({
+      code: 'FAUCET_STATUS_FIELD_INVALID', origin: 'upstream', category: 'faucet', severity: 'warn', confidence: 'confirmed',
+      title: 'Faucet status flags have an invalid type, so readiness is unknown',
+      summary: `Faucet /limits reports ${[fundedState === 'invalid' ? 'funded' : null, indexerState === 'invalid' ? 'claimService.indexerReady' : null].filter(Boolean).join(' and ')} with a non-boolean value. The agent lane is not reported as ready.`,
+      evidence: { fundedFlagState: fundedState, indexerReadyFlagState: indexerState },
+      recommendations: ['Re-check /limits before relying on a grant.'],
     }));
   }
 

@@ -4,6 +4,7 @@
 import { hexToU8a, stringToU8a, u8aConcat, u8aToHex } from '@polkadot/util';
 import { blake2AsU8a, checkAddress, cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { GATES } from './channel-classify.mjs';
+import { QUALIFIED_LAYOUTS } from './runtime-gate.mjs';
 import { safeFetchJson, TransportReadError } from './net.mjs';
 import { openRpc } from './rpc.mjs';
 import { readPublicSnapshot, readPublicFees, readFeeHistory, comparePublicFinality } from './public-chain.mjs';
@@ -466,8 +467,11 @@ async function readHeader(api, hash, send) {
  */
 export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = null, send = null } = {}) {
   if (atBlock === null && atHash === null) {
+    // The deep snapshot already refuses a head whose decoder runtime differs from its finalized runtime
+    // (RUNTIME_MISMATCH), so the head identity and the decoder agree here.
     return { number: snap.finalizedNumber, hash: snap.finalizedHash, at: snap.at, specVersion: snap.specVersion,
-      basis: 'finalized_head', hashVerified: true };
+      specName: snap.specName ?? null, transactionVersion: snap.transactionVersion ?? null,
+      runtimeBasis: 'finalized_head_runtime_equals_decoder', basis: 'finalized_head', hashVerified: true };
   }
   const finalized = BigInt(snap.finalizedNumber);
   let number = atBlock === null ? null : BigInt(atBlock);
@@ -503,7 +507,52 @@ export async function resolveCensusBlock(api, snap, { atBlock = null, atHash = n
     }
     throw error;
   }
-  return { number, hash, at, specVersion: at.runtimeVersion.specVersion.toNumber(), basis: 'pinned_block', hashVerified: true };
+  // The census decodes with api.at(hash); its records are qualified under that same execution runtime.
+  const runtime = await executionRuntime(api, hash, { at, header });
+  return { number, hash, at, specVersion: runtime.specVersion, specName: runtime.specName,
+    transactionVersion: runtime.transactionVersion, runtimeBasis: runtime.basis, basis: 'pinned_block', hashVerified: true };
+}
+
+/**
+ * The runtime that executed block `hash`, which is the runtime api.at(hash) decodes it with.
+ *
+ * @polkadot/api builds the registry of api.at(hash) from the metadata and version at the block's
+ * parent (base/Init.js _getBlockRegistryViaHash): the events and the storage of a block were produced
+ * by the runtime in its parent's state. state_getRuntimeVersion(hash) instead describes the runtime
+ * after the block, which differs at an upgrade block. The full identity (with the transaction
+ * version, which a decorated RuntimeVersionPartial omits) is therefore read at the parent, or at the
+ * genesis block itself, and reconciled with the decorated registry's own specName and specVersion.
+ * A mismatch with the decoder, or a failed read, yields an identity with null fields: unknown, so no
+ * semantic conclusion is drawn.
+ */
+export async function executionRuntime(api, hash, { at = null, header = null } = {}) {
+  const hex = typeof hash === 'string' ? hash.toLowerCase() : hash.toHex().toLowerCase();
+  const unknown = extra => ({ specName: null, specVersion: null, transactionVersion: null, ...extra });
+  let head = header;
+  let version;
+  let basis;
+  let sourceBlockHash;
+  try {
+    head ??= await api.rpc.chain.getHeader(hex);
+    const genesis = big(head.number) === 0n;
+    const source = genesis ? hex : head.parentHash.toHex().toLowerCase();
+    version = await api.rpc.state.getRuntimeVersion(source);
+    basis = genesis ? 'genesis_block_runtime' : 'parent_state_runtime';
+    sourceBlockHash = source;
+  } catch {
+    return unknown({ basis: 'execution_runtime_unreadable', decoderMatches: null });
+  }
+  const identity = { specName: version?.specName?.toString() ?? null, specVersion: version?.specVersion?.toNumber?.() ?? null,
+    transactionVersion: version?.transactionVersion?.toNumber?.() ?? null };
+  const decoderView = at ?? null;
+  if (decoderView) {
+    const decoder = { specName: decoderView.runtimeVersion?.specName?.toString() ?? null,
+      specVersion: decoderView.runtimeVersion?.specVersion?.toNumber?.() ?? null };
+    const matches = decoder.specName === identity.specName && decoder.specVersion === identity.specVersion;
+    if (!matches) return unknown({ basis: 'decoder_runtime_mismatch', decoderMatches: false, observed: identity, decoder, sourceBlockHash });
+    return { ...identity, basis, sourceBlockHash, decoderMatches: true };
+  }
+  return { ...identity, basis, sourceBlockHash, decoderMatches: null };
 }
 
 /** Read the voucher campaign lifecycle from Campaign.Campaign. RetainedMint.Cutoff is never cleared. */
@@ -530,24 +579,88 @@ export async function readCampaignState(at) {
 
 /**
  * Find the first finalized block whose ComputeChannel record is Closed. Closed is terminal, so the
- * predicate is monotone between the record's openedAt and the finalized head. Values are decoded with
- * the finalized runtime type. The caller must confirm the result with a terminal event in that block.
+ * predicate is monotone between the record's openedAt and the finalized head.
+ *
+ * The storage key and value type come from the connected api's own registry, so that registry's
+ * runtime (api.runtimeVersion) is the decoder identity. It must be a verified layout and, when the
+ * caller passes the finalized runtime, equal it; otherwise the search stops before any decode with
+ * `decoder_runtime_mismatch`. Blocks are decoded only when every runtime that executed a block in the
+ * searched range (the runtime in its parent's state, or genesis for block 0) uses a verified layout.
+ * Spec versions strictly increase across upgrades, so the range's runtimes are enumerated by bisecting
+ * each upgrade boundary between its first and last block; one unverified runtime anywhere in the
+ * range, even one no probe would land on, stops the search with `runtime_layout_unqualified`. The
+ * caller must confirm the result with a terminal event in that block.
  */
 export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalizedNumber, {
-  maxSteps = 40, budgetMs = 40_000, now = Date.now,
+  maxSteps = 40, budgetMs = 40_000, now = Date.now, layouts = QUALIFIED_LAYOUTS.channel_storage_history,
+  headSpecVersion = null, expectedSpecName = null,
 } = {}) {
   const storage = api.query?.computeChannel?.channels;
   if (!storage?.creator?.meta?.type?.isMap) return { block: null, reason: 'storage_unavailable', steps: 0 };
   const key = storage.key(channelIdHex);
   const valueType = api.registry.createLookupType(storage.creator.meta.type.asMap.value);
+  const connectedSpec = api.runtimeVersion?.specVersion?.toNumber?.() ?? null;
+  const connectedName = api.runtimeVersion?.specName?.toString?.() ?? null;
+  if ((headSpecVersion !== null && headSpecVersion !== connectedSpec) ||
+      (expectedSpecName !== null && connectedName !== null && connectedName !== expectedSpecName)) {
+    return { block: null, reason: 'decoder_runtime_mismatch', steps: 0,
+      specVersions: { decoder: connectedSpec, head: headSpecVersion } };
+  }
+  if (connectedSpec === null || !layouts.includes(connectedSpec)) {
+    return { block: null, reason: 'runtime_layout_unqualified', steps: 0, specVersions: { decoder: connectedSpec } };
+  }
   const deadline = now() + budgetMs;
   let steps = 0;
+  let runtimeSteps = 0;
+  let qualifiedFrom = null;
+  // Execution runtime of a height: the runtime in its parent's state (genesis for block 0).
+  const specAt = async height => {
+    try {
+      const parent = await api.rpc.chain.getBlockHash(height > 0n ? height - 1n : 0n);
+      return (await api.rpc.state.getRuntimeVersion(parent)).specVersion.toNumber();
+    } catch {
+      throw Object.assign(new Error('unavailable'), { reason: 'historical_runtime_unavailable' });
+    }
+  };
+  const runtimeBudget = () => {
+    if (++runtimeSteps > 120 || now() > deadline) throw Object.assign(new Error('budget'), { reason: 'budget' });
+  };
+  // First height in (from, to] whose execution runtime differs from `spec` (spec versions only rise).
+  const nextUpgrade = async (from, to, spec) => {
+    let a = from;
+    let b = to;
+    while (b - a > 1n) {
+      runtimeBudget();
+      const mid = (a + b) / 2n;
+      if (await specAt(mid) === spec) a = mid;
+      else b = mid;
+    }
+    return b;
+  };
+  // Every runtime that executed a block in [from, to] must use a verified layout.
+  const verifyRange = async (from, to, fromSpec) => {
+    runtimeBudget();
+    const toSpec = await specAt(to);
+    let at = from;
+    let spec = fromSpec;
+    const seen = [spec];
+    while (spec !== toSpec) {
+      at = await nextUpgrade(at, to, spec);
+      runtimeBudget();
+      spec = await specAt(at);
+      seen.push(spec);
+      if (!layouts.includes(spec)) throw Object.assign(new Error('layout'), { reason: 'runtime_layout_unqualified', seen });
+      if (seen.length > 16) throw Object.assign(new Error('budget'), { reason: 'budget' });
+    }
+    return seen;
+  };
   const closedAt = async height => {
     if (steps >= maxSteps || now() > deadline) throw Object.assign(new Error('budget'), { reason: 'budget' });
     steps++;
     let raw;
+    let hash;
     try {
-      const hash = await api.rpc.chain.getBlockHash(height);
+      hash = await api.rpc.chain.getBlockHash(height);
       raw = await api.rpc.state.getStorage(key, hash);
     } catch {
       throw Object.assign(new Error('unavailable'), { reason: 'historical_state_unavailable' });
@@ -563,7 +676,35 @@ export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalize
   let hi = BigInt(finalizedNumber);
   if (lo < 0n || lo > hi) return { block: null, reason: 'invalid_range', steps };
   try {
-    if (await closedAt(lo)) return { block: lo, reason: null, steps };
+    // The lower end is probed first with its runtime; equal versions at both ends need no further reads.
+    let loSpec = await specAt(lo);
+    if (!layouts.includes(loSpec)) {
+      // The record was opened under a layout this release does not decode. Spec versions only increase,
+      // so the first block at or above the lowest qualified version is found by bisection. If the record
+      // is still not Closed there, its close lies in qualified history; otherwise the close is unresolved.
+      const floor = Math.min(...layouts);
+      if (loSpec > floor) return { block: null, reason: 'runtime_layout_unqualified', steps, specVersions: { from: loSpec, head: connectedSpec } };
+      let a = lo;
+      let b = hi;
+      while (b - a > 1n) {
+        runtimeBudget();
+        const mid = (a + b) / 2n;
+        if (await specAt(mid) >= floor) b = mid;
+        else a = mid;
+      }
+      lo = b;
+      loSpec = await specAt(lo);
+      qualifiedFrom = lo;
+      if (!layouts.includes(loSpec)) return { block: null, reason: 'runtime_layout_unqualified', steps, specVersions: { from: loSpec, head: connectedSpec } };
+      await verifyRange(lo, hi, loSpec);
+      if (await closedAt(lo)) {
+        return { block: null, reason: 'closed_before_qualified_history', steps, qualifiedFrom: lo.toString(),
+          specVersions: { head: connectedSpec } };
+      }
+    } else {
+      await verifyRange(lo, hi, loSpec);
+      if (await closedAt(lo)) return { block: lo, reason: null, steps };
+    }
     while (hi - lo > 1n) {
       const mid = (lo + hi) / 2n;
       if (await closedAt(mid)) hi = mid;
@@ -572,7 +713,22 @@ export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalize
   } catch (error) {
     return { block: null, reason: error.reason ?? 'unavailable', steps };
   }
-  return { block: hi, reason: null, steps };
+  return { block: hi, reason: null, steps, ...(qualifiedFrom === null ? {} : { qualifiedFrom: qualifiedFrom.toString() }) };
+}
+
+/**
+ * The per-G_n price a spot channel opened at this block would pin, with @flop-labs/sdk 0.16.0
+ * `readModelPricePerGn` semantics: a runtime without price pins settles at the legacy rate 1; on a
+ * pinning runtime a positive market price is pinned, a zero price is refused by the chain, and a
+ * missing market row leaves the pallet's fallback unpredictable from exposed state.
+ */
+export function resolveSpotPrice({ pinsPrice, marketRead = true, marketPresent, pricePerGn }) {
+  if (pinsPrice === false) return { status: 'legacy_rate', pricePerGnRaw: '1', basis: 'runtime_without_price_pin' };
+  if (pinsPrice !== true || !marketRead) return { status: 'unknown', pricePerGnRaw: null, basis: 'price_pin_or_market_unreadable' };
+  if (!marketPresent) return { status: 'market_absent', pricePerGnRaw: null, basis: 'pallet_fallback_not_exposed' };
+  if (pricePerGn === null || pricePerGn === undefined) return { status: 'unknown', pricePerGnRaw: null, basis: 'market_price_undecodable' };
+  if (pricePerGn <= 0n) return { status: 'refused_zero_price', pricePerGnRaw: '0', basis: 'chain_refuses_zero_market_price' };
+  return { status: 'market_price', pricePerGnRaw: pricePerGn.toString(), basis: 'market_epoch_price_per_gflop' };
 }
 
 /** Read modelRegistry verification status and epoch market price for a modelHash. */
@@ -594,11 +750,18 @@ export async function readModelMarketInfo(at, modelHashHex) {
     modelName,
     version,
     pricePerGn,
+    priceResolution: resolveSpotPrice({ pinsPrice: typeof at.query?.computeChannel?.channelPricePerGn === 'function',
+      marketRead: Boolean(at.query.modelRegistry.marketStates), marketPresent: market?.isSome === true, pricePerGn }),
   };
 }
 
 /** Read all extrinsics and mapped ApplyExtrinsic events at a finalized block height. */
 export async function readBlockEvidence(api, finalizedNumber, height) {
+  return (await readBlockEvidenceWithRuntime(api, finalizedNumber, height)).rows;
+}
+
+/** Block rows plus the runtime identity of that block, read from the same block-specific view. */
+export async function readBlockEvidenceWithRuntime(api, finalizedNumber, height) {
   const target = BigInt(height);
   if (target < 0n || target > finalizedNumber) {
     throw new Error(`Requested block ${target} is outside finalized history (head ${finalizedNumber})`);
@@ -629,7 +792,8 @@ export async function readBlockEvidence(api, finalizedNumber, height) {
   // Runtime hooks can also close channels. Their events carry no extrinsic and never attribute issuance.
   const hookEvents = events.filter(record => !record.phase.isApplyExtrinsic).map(toRow);
   if (hookEvents.length) rows.push({ tx: null, pallet: null, phase: 'hook', height: Number(target), events: hookEvents });
-  return rows;
+  // The events were decoded with api.at(hash), so they are qualified under that block's execution runtime.
+  return { rows, runtime: await executionRuntime(api, hash, { at, header: signed.block.header }) };
 }
 
 const unsignedArg = value => /^\d{1,39}$/.test(String(value ?? '')) ? BigInt(value) : null;
@@ -641,12 +805,16 @@ const unsignedArg = value => /^\d{1,39}$/.test(String(value ?? '')) ? BigInt(val
  * `refundArg: null` means the event carries no refund amount, so it stays unresolved.
  */
 export const TERMINAL_EVENTS = {
-  'computeChannel.Settled': { outcome: 'settled', paid: true, minerPaidArg: 1 },
+  // (channel_id, miner_paid, burned, aggregate_gn, cooperative)
+  'computeChannel.Settled': { outcome: 'settled', minerPaidArg: 1 },
   'computeChannel.TimedOutRefunded': { outcome: 'timeout_refund', refundArg: 1 },
   'computeChannel.ForceOpenExpired': { outcome: 'force_open_expired', refundArg: 2 },
   'computeChannel.DegradedRefunded': { outcome: 'degraded_refund', refundArg: 2 },
   'computeChannel.ToplocEscalationTimedOut': { outcome: 'toploc_inconclusive_refund', refundArg: 2 },
-  'computeChannel.ForwardSettled': { outcome: 'forward_settled', paid: true, minerPaidArg: 3, refundArg: 4 },
+  // (channel_id, outcome, delivered_gn, miner_paid, buyer_refunded, buyer_damages, backup_bounty, bond_released,
+  // bond_slashed). The outcome (disposition) decides what the amounts mean; it is never discarded.
+  'computeChannel.ForwardSettled': { outcome: 'forward_settled', dispositionArg: 1, deliveredGnArg: 2, minerPaidArg: 3,
+    refundArg: 4, damagesArg: 5 },
   // (channel_id, miner, agent_refunded, slashed, window_value): no audit blob published; miner paid nothing.
   'computeChannel.AuditDataForfeited': { outcome: 'audit_data_forfeited', refundArg: 2, slashedArg: 3 },
   // (channel_id, miner_paid, agent_refunded, aggregate_gn): DA loss void; miner paid the co-signed prefix only.
@@ -657,6 +825,8 @@ export const TERMINAL_EVENTS = {
   // (channel_id, turn_index, miner, slashed, validators): TOPLOC tier-2 forgery path; amount not stated.
   'computeChannel.ToplocFraudUpheld': { outcome: 'toploc_fraud_upheld', refundArg: null, slashedArg: 3 },
 };
+
+export const FORWARD_DISPOSITIONS = ['Delivered', 'TakeOrPay', 'Defaulted', 'Voided'];
 
 /** Extract the terminal event for a channel and any matching agent voucher issuance from block rows. */
 export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherAssetHex) {
@@ -671,8 +841,15 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
     const spec = TERMINAL_EVENTS[terminal[0].name];
     const settled = terminal[0].name === 'computeChannel.Settled';
     const args = terminal[0].args ?? [];
-    // A void pays the miner only when the co-signed prefix is nonzero.
-    const paid = spec.paid === true || (spec.paidArg !== undefined && (unsignedArg(args[spec.paidArg]) ?? 0n) > 0n);
+    // Payment is derived from a present, decoded miner amount: zero is unpaid, a missing or malformed
+    // amount is unknown. Events with no miner-payment field (refund and fraud paths) pay the miner nothing.
+    const minerPaid = spec.minerPaidArg !== undefined ? unsignedArg(args[spec.minerPaidArg]) : null;
+    const paid = spec.minerPaidArg === undefined ? false : minerPaid === null ? null : minerPaid > 0n;
+    const paidBasis = spec.minerPaidArg === undefined ? 'event_has_no_miner_payment'
+      : minerPaid === null ? 'amount_missing_or_malformed' : 'event_amount';
+    const dispositionRaw = spec.dispositionArg !== undefined ? String(args[spec.dispositionArg] ?? '') : null;
+    const disposition = dispositionRaw === null ? null
+      : FORWARD_DISPOSITIONS.includes(dispositionRaw) ? dispositionRaw : 'unrecognized';
     const direct = row.pallet === 'computeChannel';
     const normalized = account => {
       try { return u8aToHex(decodeAddress(account)); } catch { return null; }
@@ -687,12 +864,16 @@ export function extractTerminalProof(rows, channelIdHex, walletAddress, voucherA
     return {
       outcome: spec.outcome,
       paid,
+      paidBasis,
+      disposition,
       eventName: terminal[0].name,
       mint,
       voucherRecipient: issuance.length === 1 ? issuance[0].args[1] : null,
       voucherAttribution: !settled ? 'not_applicable'
         : issuance.length === 1 ? (wallet ? 'supplied_recipient_matched' : 'same_extrinsic_candidate') : 'unresolved',
-      minerPaid: spec.minerPaidArg !== undefined ? unsignedArg(args[spec.minerPaidArg]) : null,
+      minerPaid,
+      deliveredGn: spec.deliveredGnArg !== undefined ? unsignedArg(args[spec.deliveredGnArg]) : null,
+      buyerDamages: spec.damagesArg !== undefined ? unsignedArg(args[spec.damagesArg]) : null,
       burned: settled ? unsignedArg(args[2]) : null,
       aggregateGn: settled ? unsignedArg(args[3]) : spec.aggregateGnArg !== undefined ? unsignedArg(args[spec.aggregateGnArg]) : null,
       cooperative: settled && args[4] !== undefined ? args[4] === 'true' : null,
@@ -832,7 +1013,8 @@ export function createLiveProvider({
         throw error;
       }
       return { ...census, at: { number: BigInt(block.number), hash: block.hash, specVersion: block.specVersion,
-        basis: block.basis, hashVerified: block.hashVerified, finalizedHead: BigInt(snap.finalizedNumber) } };
+        specName: block.specName ?? null, transactionVersion: block.transactionVersion ?? null,
+        runtimeBasis: block.runtimeBasis ?? null, basis: block.basis, hashVerified: block.hashVerified, finalizedHead: BigInt(snap.finalizedNumber) } };
     },
     async getCampaignState() {
       const snap = await this.getDeepSnapshot();
@@ -841,7 +1023,8 @@ export function createLiveProvider({
     async locateTerminalBlock(channelId, fromBlock) {
       const snap = await this.getDeepSnapshot();
       const { api } = await ensureApi();
-      return locateTerminalBlock(api, channelId, fromBlock, snap.finalizedNumber, { budgetMs: timeoutMs * 2 });
+      return locateTerminalBlock(api, channelId, fromBlock, snap.finalizedNumber, { budgetMs: timeoutMs * 2,
+        headSpecVersion: snap.specVersion, expectedSpecName: profile.runtimeSpecName ?? null });
     },
     async getOfferFeeProfile(sdk) {
       profileCache ??= this.getDeepSnapshot().then(snapshot => sdk.newSessionOfferFeeProfile(snapshot.at));
@@ -897,6 +1080,12 @@ export function createLiveProvider({
       if (!conn.api || snap.genesisMismatch) return [];
       return readBlockEvidence(conn.api, snap.finalizedNumber, height);
     },
+    async getBlockEvidenceWithRuntime(height) {
+      const conn = await ensureApi();
+      const snap = await this.getSnapshot();
+      if (!conn.api || snap.genesisMismatch) return { rows: [], runtime: null };
+      return readBlockEvidenceWithRuntime(conn.api, snap.finalizedNumber, height);
+    },
     async fetchJson(url, opts = {}) {
       return safeFetchJson(url, { timeoutMs, fetcher, lookup, ...opts });
     },
@@ -949,6 +1138,14 @@ async function fixtureGateLookup(census, ids, names) {
   return out;
 }
 
+/** Runtime identity at a fixture height: `blockRuntimes[height]` overrides the head runtime. */
+function fixtureRuntimeAt(fixture, snap, height) {
+  const row = fixture.blockRuntimes?.[String(height)] ?? {};
+  return { specName: row.specName ?? snap.specName ?? null,
+    specVersion: row.specVersion === undefined ? snap.specVersion : Number(row.specVersion),
+    transactionVersion: row.transactionVersion === undefined ? snap.transactionVersion : Number(row.transactionVersion) };
+}
+
 /** Create an offline deterministic provider backed by a JSON fixture file/object. */
 export function createFixtureProvider(fixture, { profile } = {}) {
   const chain = fixture.chain ?? {};
@@ -978,7 +1175,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         bestNumber: parseBigIntField(chain.bestNumber ?? chain.finalizedNumber, 0n),
         timestampMs: chain.timestampMs ?? (fixture.checkedAt ? Date.parse(fixture.checkedAt) : null),
         specName: chain.specName ?? profile?.runtimeSpecName ?? 'flop-testnet',
-        specVersion: Number(chain.specVersion ?? 1014042),
+        specVersion: Number(chain.specVersion ?? 1014049),
         transactionVersion: Number(chain.transactionVersion ?? 2),
         voucherCutoffBlock: chain.voucherCutoffBlock !== undefined && chain.voucherCutoffBlock !== null
           ? parseBigIntField(chain.voucherCutoffBlock)
@@ -998,6 +1195,10 @@ export function createFixtureProvider(fixture, { profile } = {}) {
     async getFeeMultiplier() {
       const fm = fixture.feeMultiplier;
       if (!fm) return { samples: [], min: null, median: null, max: null };
+      // Fixture convention, as in the live reader: samples[0] is the finalized head; `head: null` simulates a failed head read.
+      const headBlock = parseBigIntField(chain.finalizedNumber, 0n);
+      const headOf = fallback => ({ block: headBlock,
+        raw: Object.hasOwn(fm, 'head') ? (fm.head === null ? null : BigInt(fm.head)) : fallback });
       if (Array.isArray(fm.samples)) {
         const samples = fm.samples.map(s => BigInt(s));
         const sorted = [...samples].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -1006,6 +1207,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
           min: sorted[0] ?? null,
           median: sorted[sorted.length >> 1] ?? null,
           max: sorted[sorted.length - 1] ?? null,
+          head: headOf(samples[0] ?? null),
         };
       }
       const median = parseBigIntField(fm.median ?? fm, 10n ** 18n);
@@ -1014,6 +1216,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         min: parseBigIntField(fm.min, median),
         median,
         max: parseBigIntField(fm.max, median),
+        head: headOf(median),
       };
     },
     async getExistentialDeposit() {
@@ -1122,7 +1325,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         async (ids, names) => fixtureGateLookup(census, ids, names));
       return { records, pages: walk.pages, complete: walk.complete, offset: censusOffset(hash),
         keyHasher: 'Blake2_128Concat', auxiliary, gates, gateLookups: summary,
-        at: { number, hash, specVersion: snap.specVersion, basis: atBlock === null && atHash === null ? 'finalized_head' : 'pinned_block',
+        at: { number, hash, ...fixtureRuntimeAt(fixture, snap, number), basis: atBlock === null && atHash === null ? 'finalized_head' : 'pinned_block',
           hashVerified: true, finalizedHead: finalized } };
     },
     async getChannelEvidence(channelId) {
@@ -1157,10 +1360,16 @@ export function createFixtureProvider(fixture, { profile } = {}) {
         modelName: entry.modelName ?? null,
         version: entry.version ?? null,
         pricePerGn: entry.pricePerGn !== undefined && entry.pricePerGn !== null ? parseBigIntField(entry.pricePerGn) : null,
+        // Fixture runtimes pin prices unless `chain.pinsChannelPrice` is false; a missing pricePerGn is an absent market row.
+        priceResolution: resolveSpotPrice({ pinsPrice: chain.pinsChannelPrice !== false, marketPresent: entry.pricePerGn !== undefined && entry.pricePerGn !== null,
+          pricePerGn: entry.pricePerGn !== undefined && entry.pricePerGn !== null ? parseBigIntField(entry.pricePerGn) : null }),
       };
     },
     async getBlockEvidence(height) {
       return fixture.blocks?.[String(height)] ?? [];
+    },
+    async getBlockEvidenceWithRuntime(height) {
+      return { rows: fixture.blocks?.[String(height)] ?? [], runtime: fixtureRuntimeAt(fixture, await this.getSnapshot(), height) };
     },
     async fetchJson(url) {
       const httpMap = fixture.http ?? {};

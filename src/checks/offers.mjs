@@ -3,6 +3,7 @@ import { decodeAddress } from '@polkadot/util-crypto';
 import { finding, transportFailure } from '../model.mjs';
 import { formatFlop, sanitizeText, toPlanck } from '../format.mjs';
 import { CATALOG_MAX_BYTES, parseExternalUrl } from '../net.mjs';
+import { describeGate, qualifyRuntime } from '../runtime-gate.mjs';
 
 const HEX32 = /^0x[0-9a-f]{64}$/i;
 const HEX64 = /^0x[0-9a-f]{128}$/i;
@@ -27,7 +28,7 @@ function unsigned(value) {
  * of the same length can serialize to more bytes (JSON escaping, multibyte text) and need more work.
  * Returns `{ kind: 'unknown', reason }` instead of guessing when any input is missing.
  */
-export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePerGn = null, promptBytes, maxTokens, nowMs }) {
+export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePerGn = null, priceResolution = null, promptBytes, maxTokens, nowMs }) {
   if (!pricing) return { kind: 'unknown', reason: 'sdk_pricing_unavailable' };
   if (!entry) return { kind: 'unknown', reason: 'model_not_in_catalog' };
   if (basePerTurn === null || basePerTurn === undefined) return { kind: 'unknown', reason: 'base_per_turn_unavailable' };
@@ -38,13 +39,33 @@ export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePe
     return { kind: 'unknown', reason: 'miner_price_not_in_catalog' };
   }
   const source = entry['x-flop'].price_sources.find(row => row?.miner_address === miner) ?? null;
-  let pricePerGn = chainPricePerGn > 0n ? chainPricePerGn : null;
-  let priceSource = pricePerGn ? 'chain_model_price' : null;
-  if (!pricePerGn && typeof source?.flop_per_gn === 'string' && /^\d{1,20}(?:\.\d{1,18})?$/.test(source.flop_per_gn)) {
-    pricePerGn = toPlanck(source.flop_per_gn);
-    priceSource = 'catalog_flop_per_gn';
+  // The bound uses the price the chain would pin at the selected block (SDK readModelPricePerGn
+  // semantics). A catalog price never substitutes for an unknown, absent or refused chain price; it can
+  // only describe an informative scenario that cannot qualify a candidate.
+  const resolution = priceResolution ?? (chainPricePerGn === null || chainPricePerGn === undefined
+    ? { status: 'unknown', basis: 'price_resolution_not_read' }
+    : chainPricePerGn > 0n ? { status: 'market_price', basis: 'market_epoch_price_per_gflop' }
+      : { status: 'refused_zero_price', basis: 'chain_refuses_zero_market_price' });
+  const catalogPrice = typeof source?.flop_per_gn === 'string' && /^\d{1,20}(?:\.\d{1,18})?$/.test(source.flop_per_gn)
+    ? toPlanck(source.flop_per_gn) : null;
+  let pricePerGn = null;
+  let priceSource = null;
+  if (resolution.status === 'market_price') {
+    pricePerGn = BigInt(resolution.pricePerGnRaw ?? chainPricePerGn);
+    priceSource = 'chain_model_price';
+  } else if (resolution.status === 'legacy_rate') {
+    pricePerGn = 1n;
+    priceSource = 'legacy_rate_runtime_without_pin';
+  } else if (resolution.status === 'refused_zero_price') {
+    return { kind: 'refused', reason: 'chain_refuses_zero_market_price', priceResolution: resolution };
   }
-  if (!pricePerGn) return { kind: 'unknown', reason: 'price_per_gn_unavailable' };
+  if (!pricePerGn) {
+    return { kind: 'unknown', reason: resolution.status === 'market_absent' ? 'market_price_absent_unpredictable' : 'chain_price_unknown',
+      priceResolution: resolution,
+      // Informative only: never an escrow bound, never qualifies a candidate.
+      catalogScenario: catalogPrice ? { kind: 'catalog_price_scenario', catalogPricePerGnRaw: catalogPrice.toString(),
+        qualifies: false, note: 'catalog flop_per_gn is not the price the chain pins' } : null };
+  }
   // The reference request must fit the model's published output cap, or no request of that shape is supported.
   if (Number.isSafeInteger(model.maxOutputTokens) && maxTokens > model.maxOutputTokens) {
     return { kind: 'unknown', reason: 'max_tokens_exceeds_model_output_cap' };
@@ -63,7 +84,7 @@ export function sdkTurnTariff({ pricing, entry, miner, basePerTurn, chainPricePe
     kind: 'envelope_bound', basis: 'sdk_worst_case_turn_gn', valueRaw: basePerTurn + pricePerGn * gn,
     envelope: { messages: 1, role: 'user', contentBytes: promptBytes, contentShape: 'ascii_x_repeated',
       encodedBytes, maxTokens, scope: 'this serialized request only' },
-    gnBound: gn, pricePerGnRaw: pricePerGn, priceSource,
+    gnBound: gn, pricePerGnRaw: pricePerGn, priceSource, priceResolution: resolution,
     gnPerPromptToken: source?.gn_per_prompt_token ?? null, gnPerCompletionToken: source?.gn_per_completion_token ?? null,
     contextLength: model.contextLength ?? null, priceExpiresAt: model.priceExpiresAt ?? null, reason: null,
   };
@@ -126,18 +147,13 @@ function summarizeIndexerFacts(facts) {
   };
 }
 
-/** Runtime identity gate: exact SDK spec allowlist and the profile's transaction version. */
+/**
+ * Runtime identity gate for offer admission: the profile's spec name and transaction version and the
+ * exact SDK spec allowlist, the same identity the separate `runtime` command checks.
+ */
 export function runtimeCompatibility(snapshot, profile, supported) {
-  const specVersion = snapshot?.specVersion ?? null;
-  const transactionVersion = snapshot?.transactionVersion ?? null;
-  const expectedTransactionVersion = profile.transactionVersion ?? null;
-  const specQualified = specVersion === null || !Array.isArray(supported) ? null : supported.includes(specVersion);
-  const txMatches = transactionVersion === null || expectedTransactionVersion === null ? null
-    : transactionVersion === expectedTransactionVersion;
-  const status = specQualified === false || txMatches === false ? 'unsupported'
-    : specQualified === true && txMatches === true ? 'supported' : 'unknown';
-  return { status, specVersion, transactionVersion, expectedTransactionVersion, specQualified, txMatches,
-    basis: 'bundled @flop-labs/sdk SUPPORTED_SPEC_VERSIONS and the network profile transaction version' };
+  return qualifyRuntime(snapshot, profile, supported, { operation: 'offer_admission',
+    block: snapshot?.finalizedNumber ?? null });
 }
 
 /**
@@ -357,7 +373,8 @@ export async function checkOffers({
     const model = await memo(modelReads, offer.modelHash, () => provider.getModelInfo(offer.modelHash));
     const tariff = runtimeGate.status === 'unsupported' ? { kind: 'unknown', reason: 'runtime_unsupported_by_sdk' }
       : sdkTurnTariff({ pricing, entry: catalogEntries.get(offer.modelHash), miner: offer.miner,
-        basePerTurn: deep?.basePerTurn ?? null, chainPricePerGn: model?.pricePerGn ?? null, promptBytes, maxTokens, nowMs });
+        basePerTurn: deep?.basePerTurn ?? null, chainPricePerGn: model?.pricePerGn ?? null,
+        priceResolution: model ? model.priceResolution ?? null : { status: 'unknown', basis: 'model_registry_unreadable' }, promptBytes, maxTokens, nowMs });
     return { ...candidate, model, tariff };
   }
   const priced = [];
@@ -397,7 +414,11 @@ export async function checkOffers({
     const identity = modelIdentityCheck(offer, catalogEntries.get(offer.modelHash), pricing);
     const identityMatches = identity.status === 'matches' ? true : identity.status === 'unverified' ? null : false;
     const runtimeSupported = runtimeGate.status === 'supported' ? true : runtimeGate.status === 'unsupported' ? false : null;
-    const gates = { runtimeSupported, identityMatches, fresh, nonceUnused, feeProfileMatches, maxTurnsAccepted,
+    // A zero market price on a pinning runtime is refused by the chain: the opening cannot succeed.
+    const priceStatus = tariff.priceResolution?.status ?? model?.priceResolution?.status ?? null;
+    const chainPriceAccepted = tariff.kind === 'refused' || priceStatus === 'refused_zero_price' ? false
+      : ['market_price', 'legacy_rate'].includes(priceStatus) ? true : null;
+    const gates = { runtimeSupported, identityMatches, fresh, nonceUnused, feeProfileMatches, maxTurnsAccepted, chainPriceAccepted,
       modelVerified: model?.verified ?? null, minerActive: miner?.active ?? null,
       calibrationCurrent: miner?.calibration?.current ?? null };
     const checks = Object.values(gates);
@@ -434,7 +455,10 @@ export async function checkOffers({
         pricePerGnRaw: tariff.pricePerGnRaw?.toString() ?? null, priceSource: tariff.priceSource ?? null,
         gnPerPromptToken: tariff.gnPerPromptToken ?? null, gnPerCompletionToken: tariff.gnPerCompletionToken ?? null,
         promptBytes, maxTokens, envelope: tariff.envelope ?? null,
+        priceResolution: tariff.priceResolution ?? model?.priceResolution ?? null,
+        catalogScenario: tariff.catalogScenario ?? null,
       },
+      chainPriceAccepted,
       // Conditional on the reference envelope when the tariff is known; otherwise only the signed floor,
       // which may under-size the escrow. Neither is a guarantee for another request.
       estimatedEscrowKind: tariffEstimate !== null ? 'conditional_envelope_bound' : 'signed_minimum_only',
@@ -538,7 +562,7 @@ export async function checkOffers({
   if (runtimeGate.status === 'unsupported') {
     findings.push(finding({ code: 'OFFER_RUNTIME_UNSUPPORTED', category: 'offers', severity: 'warn', confidence: 'confirmed',
       origin: 'compatibility', title: 'The live runtime is outside the bundled SDK qualification',
-      summary: `Runtime specVersion ${runtimeGate.specVersion} (transaction version ${runtimeGate.transactionVersion}) is not qualified by the bundled SDK (expected transaction version ${runtimeGate.expectedTransactionVersion}). No offer is admitted and no tariff is priced.`,
+      summary: `Runtime ${runtimeGate.specName ?? 'unknown'}/${runtimeGate.specVersion} (transaction version ${runtimeGate.transactionVersion}) is not qualified: ${describeGate(runtimeGate)}. No offer is admitted and no tariff is priced.`,
       evidence: runtimeGate }));
   }
   if (data.offersSummary.precisionMismatches) {

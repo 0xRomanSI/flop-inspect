@@ -15,6 +15,19 @@ export function sdkDefaultOpenCeiling(specVersion) {
   return specVersion < SDK_FEE_CAP_SPEC_VERSION ? PLANCK * 5000n : PLANCK * 50n;
 }
 
+/**
+ * The SDK's default pre-open decision for one multiplier observation: SDK 0.16.0
+ * `assertFeeMultiplierWithin` refuses only when a positive ceiling is configured and the observed value
+ * exceeds it (equality is admitted). A missing observation is `unknown` here; the SDK itself would skip
+ * the check, which does not establish that the open is within policy.
+ */
+export function sdkOpenAdmission(multiplierRaw, ceilingRaw) {
+  if (ceilingRaw === null || ceilingRaw === undefined) return 'unknown';
+  if (ceilingRaw <= 0n) return 'not_checked';
+  if (multiplierRaw === null || multiplierRaw === undefined) return 'unknown';
+  return multiplierRaw > ceilingRaw ? 'refused' : 'admitted';
+}
+
 /** Summarize sampled fee rows. Returns null when no row carries a multiplier. */
 export function summarizeFeeHistory(history) {
   const readable = history.rows.filter(row => row.multiplier !== null);
@@ -211,9 +224,27 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
     }
   }
 
-  // Fee multiplier congestion check
+  // Fee multiplier: the head observation decides the SDK default-policy comparison; the median of the
+  // sampled heights describes congestion only.
   try {
     const fee = await provider.getFeeMultiplier(snapshot.finalizedNumber);
+    const sdkCeiling = sdkDefaultOpenCeiling(snapshot.specVersion);
+    const headRaw = fee.head?.raw ?? null;
+    const admission = sdkOpenAdmission(headRaw, sdkCeiling);
+    const policy = {
+      head: { block: fee.head?.block?.toString() ?? snapshot.finalizedNumber.toString(), raw: headRaw?.toString() ?? null,
+        multiplier: headRaw === null ? null : formatMultiplier(headRaw, 2), status: headRaw === null ? 'unknown' : 'observed' },
+      sdkDefaultOpenCeiling: sdkCeiling === null ? null : formatMultiplier(sdkCeiling, 0),
+      sdkDefaultOpenCeilingRaw: sdkCeiling?.toString() ?? null,
+      sdkDefaultOpenAdmission: admission,
+      sdkDefaultOpenAdmissionBasis: 'finalized head multiplier compared with the default SDK ceiling for the finalized runtime (refused only when strictly above)',
+    };
+    if (fee.median === null && provider.sourceMode !== 'live' && headRaw === null) {
+      // No observation at all in a fixture: nothing to report.
+    } else if (fee.median === null) {
+      data.feeMultiplier = { sampleCount: 0, requestedSamples: fee.requestedSamples ?? 0, min: null, median: null, max: null,
+        medianRaw: null, ...policy };
+    }
     if (fee.median !== null) {
       const medianStr = formatMultiplier(fee.median, 2);
       const minStr = formatMultiplier(fee.min, 2);
@@ -225,27 +256,37 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         median: medianStr,
         max: maxStr,
         medianRaw: fee.median.toString(),
+        ...policy,
       };
-      const sdkCeiling = sdkDefaultOpenCeiling(snapshot.specVersion);
-      if (sdkCeiling !== null) {
-        data.feeMultiplier.sdkDefaultOpenCeiling = formatMultiplier(sdkCeiling, 0);
-        if (fee.median > sdkCeiling) {
-          findings.push(finding({
-            code: 'FEE_ABOVE_SDK_OPEN_CEILING',
-            category: 'network',
-            severity: 'warn',
-            confidence: 'confirmed',
-            origin: 'upstream',
-            title: 'Default SDK and CLI session opens are refused at this fee level',
-            summary: `Median nextFeeMultiplier ${medianStr}x is above the ${formatMultiplier(sdkCeiling, 0)}x default ceiling that @flop-labs/sdk 0.16.0 and @flop-labs/cli 0.11.1 apply on runtime ${snapshot.specVersion}. They refuse to open a new session before anything is submitted unless the caller overrides maxFeeMultiplierRaw.`,
-            evidence: { ...data.feeMultiplier, specVersion: snapshot.specVersion },
-            recommendations: [
-              'Wait for the multiplier to fall instead of raising the ceiling: recovering a failed session costs more at this level.',
-              'Track the trend with `flop-inspect network --fee-history 6`.',
-            ],
-          }));
-        }
-      }
+    }
+    if (data.feeMultiplier && admission === 'refused') {
+      findings.push(finding({
+        code: 'FEE_ABOVE_SDK_OPEN_CEILING',
+        category: 'network',
+        severity: 'warn',
+        confidence: 'likely',
+        origin: 'upstream',
+        title: 'Default SDK and CLI session opens are refused at this fee level',
+        summary: `The finalized head nextFeeMultiplier ${policy.head.multiplier}x at block ${policy.head.block} is above the ${policy.sdkDefaultOpenCeiling}x default ceiling that @flop-labs/sdk 0.16.0 and @flop-labs/cli 0.11.1 apply on runtime ${snapshot.specVersion}. With the default policy they refuse to open a new session before anything is submitted, unless the caller overrides maxFeeMultiplierRaw. The SDK reads the value again when it opens, and it can differ by then.`,
+        evidence: { ...data.feeMultiplier, specVersion: snapshot.specVersion },
+        recommendations: [
+          'Wait for the multiplier to fall instead of raising the ceiling: recovering a failed session costs more at this level.',
+          'Track the trend with `flop-inspect network --fee-history 6`.',
+        ],
+      }));
+    } else if (data.feeMultiplier && admission === 'unknown' && sdkCeiling !== null) {
+      findings.push(finding({
+        code: 'FEE_SDK_OPEN_CEILING_UNKNOWN', category: 'network', severity: 'warn', confidence: 'unknown', origin: 'unknown',
+        title: 'Whether the default SDK policy would admit a session open is unknown',
+        summary: `The finalized head fee multiplier could not be read, so it cannot be compared with the ${policy.sdkDefaultOpenCeiling}x default ceiling. Older samples do not stand in for it.`,
+        evidence: data.feeMultiplier,
+        recommendations: ['Retry the read before relying on the default client policy.'],
+      }));
+    }
+    if (fee.median !== null) {
+      const medianStr = formatMultiplier(fee.median, 2);
+      const minStr = formatMultiplier(fee.min, 2);
+      const maxStr = formatMultiplier(fee.max, 2);
       if (fee.median > FEE_HIGH) {
         findings.push(finding({
           code: 'FEE_CONGESTION_HIGH',

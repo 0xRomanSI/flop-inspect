@@ -148,11 +148,11 @@ test('M3: a precision or model-hash mismatch blocks; a missing identity stays un
 
 test('M3: an unlisted spec or a different transaction version is unsupported and blocks preflight', async () => {
   const supported = [1014047];
-  assert.equal(runtimeCompatibility({ specVersion: 1014047, transactionVersion: 2 }, profile, supported).status, 'supported');
-  assert.equal(runtimeCompatibility({ specVersion: 1014047, transactionVersion: 3 }, profile, supported).status, 'unsupported');
-  assert.equal(runtimeCompatibility({ specVersion: 1014048, transactionVersion: 2 }, profile, supported).status, 'unsupported');
-  assert.equal(runtimeCompatibility({ specVersion: null, transactionVersion: 2 }, profile, supported).status, 'unknown');
-  const runtimeGate = runtimeCompatibility({ specVersion: 1014047, transactionVersion: 3 }, profile, supported);
+  assert.equal(runtimeCompatibility({ specName: 'flop-testnet', specVersion: 1014047, transactionVersion: 2 }, profile, supported).status, 'supported');
+  assert.equal(runtimeCompatibility({ specName: 'flop-testnet', specVersion: 1014047, transactionVersion: 3 }, profile, supported).status, 'unsupported');
+  assert.equal(runtimeCompatibility({ specName: 'flop-testnet', specVersion: 1014048, transactionVersion: 2 }, profile, supported).status, 'unsupported');
+  assert.equal(runtimeCompatibility({ specName: 'flop-testnet', specVersion: null, transactionVersion: 2 }, profile, supported).status, 'unknown');
+  const runtimeGate = runtimeCompatibility({ specName: 'flop-testnet', specVersion: 1014047, transactionVersion: 3 }, profile, supported);
   const offer = { estimatedEscrowRaw: '50', openFeeRaw: '10', tariff: { kind: 'envelope_bound' },
     admission: 'passes_sampled_chain_checks', serviceReadiness: 'unverified' };
   const result = await assessPreflight({ provider: {}, offers: [offer], runtimeGate });

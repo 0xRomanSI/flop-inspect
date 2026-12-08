@@ -48,18 +48,39 @@ export async function verifyReceiptEvidence(bundle) {
       channelId: bundle.channelId, finalRoot: bundle.finalRoot, aggregateGn: String(gn), payableRaw: String(payable) });
 }
 
+const U32_MAX = 0xffff_ffff;
+/** A JSON number that the signed encoding represents exactly as an unsigned 32-bit integer. */
+export const isU32 = value => Number.isSafeInteger(value) && value >= 0 && value <= U32_MAX;
+/** A JSON number that the signed u64 timestamp encoding represents exactly (safe nonnegative integer). */
+export const isExactU64 = value => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * The checkpoint tuple's numeric fields, checked against the exact domains the SDK's signed encoding
+ * uses (u32 height, spec version and index; u64 milliseconds). The encoding normalizes other values
+ * with `>>> 0` and truncation, so a signature over the normalized tuple would not authenticate the
+ * value as supplied. Returns the offending field names.
+ */
+export function checkpointDomainViolations(artifact) {
+  return [['blockNumber', isU32], ['specVersion', isU32], ['checkpointIndex', isU32], ['blockTimeMs', isExactU64]]
+    .filter(([field, valid]) => !valid(artifact?.[field])).map(([field]) => field);
+}
+
 export async function verifyCheckpointEvidence(artifact, anchor, profile) {
   const chainIds = profile.network === 'devnet' ? ['flop_devnet_ts', profile.chainId] : [profile.chainId];
   const supportedChain = chainIds.includes(anchor?.chainId);
   const authorities = anchor?.authorities;
-  if (!supportedChain || !isHash(anchor?.authoritySetHash) || !Number.isSafeInteger(anchor?.referenceBlock) ||
-      anchor.referenceBlock < 0 || !Array.isArray(authorities) || authorities.length < 1 || authorities.length > 512 ||
+  if (!supportedChain || !isHash(anchor?.authoritySetHash) || !isU32(anchor?.referenceBlock) || !Array.isArray(authorities) || authorities.length < 1 || authorities.length > 512 ||
       !authorities.every(row => isHash(row?.authorityId) && quantity(row?.stake, 128) > 0n)) {
     return report('checkpoint', 'rejected', 'CHECKPOINT_TRUST_INVALID', 'Checkpoint trust input is invalid',
       'Supply an independently trusted chain ID, reference height, ordered public authorities, stake weights and authority set hash.');
   }
-  if (!artifact || !Number.isSafeInteger(artifact.blockNumber) || artifact.blockNumber < 0 ||
-      artifact.blockNumber > anchor.referenceBlock) {
+  const outOfDomain = checkpointDomainViolations(artifact);
+  if (!artifact || typeof artifact !== 'object' || outOfDomain.length) {
+    return report('checkpoint', 'rejected', 'CHECKPOINT_FIELD_OUT_OF_DOMAIN', 'Checkpoint numeric fields are outside the signed encoding',
+      `${outOfDomain.join(', ') || 'The artifact'} must be ${outOfDomain.includes('blockTimeMs') && outOfDomain.length === 1 ? 'a nonnegative safe integer' : 'an integer the signed encoding represents exactly (u32 height, spec version and index; nonnegative safe-integer milliseconds)'}. The tuple is rejected before signature verification, because a signature over the normalized encoding would not authenticate the value as supplied.`,
+      { fields: outOfDomain });
+  }
+  if (artifact.blockNumber > anchor.referenceBlock) {
     return report('checkpoint', 'rejected', 'CHECKPOINT_HEIGHT_INVALID', 'Checkpoint height is invalid',
       'The checkpoint height must be at or below the independently supplied reference height.');
   }
