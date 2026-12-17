@@ -20,7 +20,7 @@
  * SettlementTariffPay and ChallengeWindowExtensions, the ten closing events, Assets.Issued and
  * System.ExtrinsicSuccess. A version outside the list is never decoded with these layouts.
  */
-const VERIFIED = Object.freeze([1014042, 1014047, 1014049]);
+const VERIFIED = Object.freeze([1014042, 1014047, 1014049, 1014057]);
 export const QUALIFIED_LAYOUTS = Object.freeze({
   channel_classification: VERIFIED,
   terminal_events: VERIFIED,
@@ -28,11 +28,12 @@ export const QUALIFIED_LAYOUTS = Object.freeze({
   offer_admission: null, // admission follows the SDK allowlist alone, as the official client does
 });
 
-/** Upgrade-boundary blocks whose metadata established QUALIFIED_LAYOUTS (verified 2026-12-08). */
+/** Upgrade-boundary blocks whose metadata established QUALIFIED_LAYOUTS (verified 2026-12-08; 1014057 on 2026-12-17). */
 export const LAYOUT_EVIDENCE = Object.freeze({
-  testnet: Object.freeze({ 'flop-testnet/1014042': 745003, 'flop-testnet/1014047': [745004, 1024891], 'flop-testnet/1014049': 1024892 }),
+  testnet: Object.freeze({ 'flop-testnet/1014042': 745003, 'flop-testnet/1014047': [745004, 1024891], 'flop-testnet/1014049': [1024892, 1497058],
+    'flop-testnet/1014057': 1497059 }),
   devnet: Object.freeze({ 'tzkv-runtime/1014042': [5009844, 5360686], 'tzkv-runtime/1014047': [5360687, 5655991],
-    'tzkv-runtime/1014049': 5655992 }),
+    'tzkv-runtime/1014049': [5655992, 6383030], 'tzkv-runtime/1014057': 6383031 }),
 });
 
 export const OPERATIONS = Object.keys(QUALIFIED_LAYOUTS);

@@ -717,7 +717,7 @@ export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalize
 }
 
 /**
- * The per-G_n price a spot channel opened at this block would pin, with @flop-labs/sdk 0.16.0
+ * The per-G_n price a spot channel opened at this block would pin, with @flop-labs/sdk 0.17.2
  * `readModelPricePerGn` semantics: a runtime without price pins settles at the legacy rate 1; on a
  * pinning runtime a positive market price is pinned, a zero price is refused by the chain, and a
  * missing market row leaves the pallet's fallback unpredictable from exposed state.

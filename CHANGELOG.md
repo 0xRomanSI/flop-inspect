@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1 · 2026-12-17
+
+A compatibility release for Testnet and Devnet runtime `1014057` (1.14.57), live since Testnet block 1497059 and Devnet block 6383031. With v0.7.0, `runtime` and `check` report `RUNTIME_UNSUPPORTED_BY_SDK` and `channel`, `wallet` and `escrow` withhold every semantic conclusion, because the bundled SDK 0.16.0 does not list the runtime. See the [migration guide](docs/migration.md#from-v070-to-v071).
+
+- Bundles `@flop-labs/sdk` 0.17.2, which admits `1014057` alongside `1014049` and keeps `1014050`–`1014056` excluded. The compatibility matrix assesses `@flop-labs/cli` 0.12.2 and `flop-sdk` 0.7.2 (whose wheel allowlist equals the SDK's), and keeps SDK 0.16.0, CLI 0.11.1 and `flop-sdk` 0.7.1 as release records for `1014049`.
+- Runtime `1014057` changes no layout FLOP Inspect reads. `scripts/compare-layouts.mjs` found the 18 types read here identical at Testnet blocks 1497058/1497059 and Devnet blocks 6383030/6383031, and a full recursive comparison of the finalized metadata found only additions: the `ProducerCommittee` pallet, the ComputeChannel cooperative-settle credit (call, events, storage), `MeteringVerifier.derive_hybrid_profile`, two `SyntheticTasks` storage items and one runtime API. Existing calls, pallet indices, transaction version 2 and the signed extensions are unchanged. `1014057` joins the verified layouts.
+- The rules cited from the SDK are unchanged in 0.17.2: the warm-pool and refund deadline code, the 50x (from `1014049`) and 5,000x open ceilings, the readiness and v2-turn refusals and the recovery codes.
+
+Unchanged: the read-only and keyless design, the allowlists, `dataContract: 3`, command names, flags and exit-code meanings. Test suite: 195 tests, including `test/v071-regressions.test.mjs`. Live checks on 2026-12-17 with `npm run test:live` passed on Testnet and Devnet at runtime `1014057`.
+
 ## 0.7.0 · 2026-12-08
 
 A security and correctness release. It resolves the eight findings (FI-01 to FI-08) of the independent review of v0.6.1 and its historical-runtime concern. The rule throughout: missing, contradictory or unqualified evidence never yields a positive result. Reports carry `dataContract: 3`. See the [migration guide](docs/migration.md#from-v061-to-v070).

@@ -137,7 +137,7 @@ function diagnoseDirectSession(envelope, add) {
       `Recovery ${recoveryCode} via ${recoveryStage} is reported as confirmed. Verify the finalized closing event independently.`,
       [inspect], evidence);
   } else if (recoveryOutcome === 'confirmed' && recoveryCode === 'TERMINAL_OUTCOME') {
-    // SDK 0.16.0 direct-session-chain: while reconciling a cooperative close, the SDK found a finalized
+    // SDK 0.17.2 direct-session-chain: while reconciling a cooperative close, the SDK found a finalized
     // terminal event other than Settled for the channel. The channel is closed; who was paid what is
     // established only by that finalized event, which this offline report has not read.
     add('DIRECT_SESSION_TERMINAL_OUTCOME_REPORTED', 'channel', 'unknown', 'warn', 'likely',
@@ -268,29 +268,29 @@ export function diagnoseErrorInput(rawInput) {
         : 'This attempted open was not submitted. The message does not say whether a previously funded channel exists; inspect any channel of the session separately.';
     add('FEE_MULTIPLIER_CEILING_REFUSED', 'network', 'configuration', 'warn', 'likely',
       'The client refused to open a session above its fee ceiling',
-      `${ceiling ? `The caller reports a chain fee multiplier of ${ceiling[2]}x above the ceiling ${ceiling[3]}x. ` : 'The caller reports a fee-ceiling refusal. '}SDK 0.16.0 and CLI 0.11.1 check this before submitting an open (default 50x from runtime 1014049, 5,000x on older runtimes). ${scope}`,
+      `${ceiling ? `The caller reports a chain fee multiplier of ${ceiling[2]}x above the ceiling ${ceiling[3]}x. ` : 'The caller reports a fee-ceiling refusal. '}SDK 0.17.2 and CLI 0.12.2 check this before submitting an open (default 50x from runtime 1014049, 5,000x on older runtimes). ${scope}`,
       ['Wait for fees to fall and check `flop-inspect network --fee-history 6`. A higher ceiling also raises what a failed session costs to recover.'],
       { ...(ceiling ? { multiplier: ceiling[2], ceiling: ceiling[3] } : {}), context: ['direct session open', 'long session open'].includes(context) ? context : null });
   }
-  // SDK 0.16.0 peer-info: the same message is used for a generic failed proof verification and for the
+  // SDK 0.17.2 peer-info: the same message is used for a generic failed proof verification and for the
   // authenticated negative response. Only the exception name AuthenticatedMinerUnreadyError
   // distinguishes them, and offline it is still the caller's report, not a verified signature.
   if (/\bAuthenticatedMinerUnreadyError\b/.test(text)) {
     add('MINER_SIGNED_UNREADY', 'offers', 'upstream', 'warn', 'likely',
       'The caller reports that the miner signed a statement that it is not ready',
-      'The input names AuthenticatedMinerUnreadyError, which SDK 0.16.0 raises only after verifying a fresh signed negative readiness response from the pinned miner. FLOP Inspect has not verified that response. The refusal comes before funding.',
+      'The input names AuthenticatedMinerUnreadyError, which SDK 0.17.2 raises only after verifying a fresh signed negative readiness response from the pinned miner. FLOP Inspect has not verified that response. The refusal comes before funding.',
       ['Choose another miner or retry this one later. Compare candidates with `flop-inspect offers --probe-miners`.']);
   } else if (/miner has no valid ready info proof/i.test(text)) {
     add('MINER_READINESS_UNVERIFIED', 'offers', 'unknown', 'warn', 'unknown',
       'The miner readiness proof did not verify',
-      'SDK 0.16.0 uses this message both when a readiness proof fails verification and when a miner signs that it is unready. The text alone does not say which, or whether the miner, the transport or a local mismatch caused it. The refusal comes before funding.',
+      'SDK 0.17.2 uses this message both when a readiness proof fails verification and when a miner signs that it is unready. The text alone does not say which, or whether the miner, the transport or a local mismatch caused it. The refusal comes before funding.',
       ['Retry, then compare candidates with `flop-inspect offers --probe-miners`. Include the exception name to distinguish an authenticated refusal.']);
   }
   if (/requires a flop\.chat-turn\.v2 chat turn|accepts text messages without the developer role only/i.test(text)) {
     add('CHAT_TURN_V2_REQUIRED', 'channel', 'configuration', 'warn', 'confirmed',
       'The model accepts only structured v2 chat turns',
-      'The model has a finalized hybrid profile (Qwen3.8). SDK 0.16.0 refused the request before anything was submitted, because such a miner refuses a v1 turn after the channel is paid for.',
-      ['Send plain text messages without the developer role, or let SDK 0.16.0 choose the v2 wire. Do not force an explicit v1 chat for this model.']);
+      'The model has a finalized hybrid profile (Qwen3.8). SDK 0.17.2 refused the request before anything was submitted, because such a miner refuses a v1 turn after the channel is paid for.',
+      ['Send plain text messages without the developer role, or let SDK 0.17.2 choose the v2 wire. Do not force an explicit v1 chat for this model.']);
   }
   if (/timeout not yet due/i.test(text)) {
     add('RECOVERY_TIMEOUT_NOT_DUE', 'channel', 'configuration', 'warn', 'confirmed',

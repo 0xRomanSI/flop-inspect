@@ -1,5 +1,16 @@
 # Migration guide
 
+## From v0.7.0 to v0.7.1
+
+v0.7.1 adds support for runtime `1014057`. The envelope, `dataContract: 3`, command names, flags and exit codes are unchanged, and no field is added or removed.
+
+| Area | Change |
+| --- | --- |
+| `runtime`, `check` | On runtime `1014057` the bundled SDK row (`basis: bundled_sdk_export`, now `0.17.2`) is supported and `RUNTIME_SDK_COMPATIBLE` is reported. v0.7.0 reported `RUNTIME_UNSUPPORTED_BY_SDK`. The CLI row is `0.12.2`, the Python row `0.7.2`. |
+| `data.compatibilityMatrix` | New release records: SDK `0.16.0`, CLI `0.11.1`, `flop-sdk` `0.7.1`. |
+| `channel`, `wallet`, `escrow` | Records and closing events read under `1014057` are interpreted; v0.7.0 reported them as raw observations under an unqualified runtime. |
+| Basis strings | Texts that name the SDK version behind a rule now name `0.17.2`. The rules (deadline conditions, the 50x and 5,000x open ceilings, readiness and v2-turn diagnostics) are unchanged. |
+
 ## From v0.6.1 to v0.7.0
 
 v0.7.0 corrects positive results that the evidence did not support. The envelope `flop-inspect/v1`, command names, flags and exit-code meanings are unchanged, but several fields change meaning, so reports carry **`dataContract: 3`**. Check `dataContract === 3` before applying the mappings below; treat `2` as the v0.5.0–v0.6.1 contract.
