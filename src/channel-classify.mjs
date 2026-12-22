@@ -5,7 +5,7 @@
 // or `unknown` (the map was unavailable, truncated or a read failed). An unknown gate that could
 // change the outcome never counts as absence: the record lands in `gates_unverified` instead.
 //
-// Deadline conditions evaluated at B (runtimes 1014042, 1014047, 1014049 and 1014057, @flop-labs/sdk 0.17.2; the warm-pool and
+// Deadline conditions evaluated at B (runtimes 1014042, 1014047, 1014049, 1014057 and 1014058, @flop-labs/sdk 0.18.0; the warm-pool and
 // direct-session refund rules below are unchanged from SDK 0.15.0):
 //   timeout                   B >  openedAt + maxDuration  SDK compute-channel/warm-pool oldChannelAction and
 //                                                         direct-session refund loop
@@ -18,7 +18,7 @@
 
 export const GATES = ['toplocEscalations', 'disputes', 'forwardPositions', 'settlementTariffPay', 'challengeWindowExtensions'];
 
-const SDK = '@flop-labs/sdk 0.17.2';
+const SDK = '@flop-labs/sdk 0.18.0';
 export const DEADLINE_RULES = {
   timeout: { rule: 'B > openedAt + maxDuration', source: `${SDK} warm-pool oldChannelAction and direct-session` },
   expire_force_open: { rule: 'B > ackDeadline', source: `${SDK} direct-session` },

@@ -18,9 +18,10 @@
  * comparison of the finalized metadata at each upgrade boundary (LAYOUT_EVIDENCE) found every type read
  * here identical: ComputeChannel.Channels, ToplocEscalations, Disputes, ForwardPositions,
  * SettlementTariffPay and ChallengeWindowExtensions, the ten closing events, Assets.Issued and
- * System.ExtrinsicSuccess. A version outside the list is never decoded with these layouts.
+ * System.ExtrinsicSuccess. A version outside the list is never decoded with these layouts, and a listed
+ * version counts as verified on a network only with LAYOUT_EVIDENCE from that network.
  */
-const VERIFIED = Object.freeze([1014042, 1014047, 1014049, 1014057]);
+const VERIFIED = Object.freeze([1014042, 1014047, 1014049, 1014057, 1014058]);
 export const QUALIFIED_LAYOUTS = Object.freeze({
   channel_classification: VERIFIED,
   terminal_events: VERIFIED,
@@ -28,10 +29,11 @@ export const QUALIFIED_LAYOUTS = Object.freeze({
   offer_admission: null, // admission follows the SDK allowlist alone, as the official client does
 });
 
-/** Upgrade-boundary blocks whose metadata established QUALIFIED_LAYOUTS (verified 2026-12-08; 1014057 on 2026-12-17). */
+/** Upgrade-boundary blocks whose metadata established QUALIFIED_LAYOUTS (verified 2026-12-08; 1014057 on 2026-12-17;
+ * 1014058 on 2026-12-22, Testnet only: Devnet still ran 1014057 at finalized block 6903249). */
 export const LAYOUT_EVIDENCE = Object.freeze({
   testnet: Object.freeze({ 'flop-testnet/1014042': 745003, 'flop-testnet/1014047': [745004, 1024891], 'flop-testnet/1014049': [1024892, 1497058],
-    'flop-testnet/1014057': 1497059 }),
+    'flop-testnet/1014057': [1497059, 1769694], 'flop-testnet/1014058': 1769695 }),
   devnet: Object.freeze({ 'tzkv-runtime/1014042': [5009844, 5360686], 'tzkv-runtime/1014047': [5360687, 5655991],
     'tzkv-runtime/1014049': [5655992, 6383030], 'tzkv-runtime/1014057': 6383031 }),
 });
@@ -65,7 +67,11 @@ export function qualifyRuntime(runtime, profile, supported, { operation = 'chann
   const specQualified = specVersion === null || !Array.isArray(supported) ? null : supported.includes(specVersion);
   const layouts = QUALIFIED_LAYOUTS[operation];
   if (layouts === undefined) throw new Error(`Unknown runtime operation: ${operation}`);
-  const layoutQualified = layouts === null ? true : specVersion === null ? null : layouts.includes(specVersion);
+  // A spec version is qualified per network: the layouts were read from that network's own metadata.
+  const evidence = LAYOUT_EVIDENCE[profile?.network];
+  const verified = layouts === null ? null
+    : layouts.filter(version => !evidence || Object.hasOwn(evidence, `${expectedSpecName}/${version}`));
+  const layoutQualified = verified === null ? true : specVersion === null ? null : verified.includes(specVersion);
   const checks = { specNameMatches, txMatches, specQualified, layoutQualified };
   const values = Object.values(checks);
   const status = values.includes(false) ? 'unsupported' : values.every(value => value === true) ? 'supported' : 'unknown';
@@ -75,7 +81,7 @@ export function qualifyRuntime(runtime, profile, supported, { operation = 'chann
     status, operation, block: block === null || block === undefined ? null : String(block),
     specName, specVersion, transactionVersion, expectedSpecName, expectedTransactionVersion,
     ...checks, failedChecks: failed, unknownChecks: unknown,
-    qualifiedLayouts: layouts === null ? null : [...layouts],
+    qualifiedLayouts: verified,
     basis: 'profile specName and transaction version, bundled @flop-labs/sdk SUPPORTED_SPEC_VERSIONS' +
       (layouts === null ? '' : ', and the layouts this release verified for the operation'),
   };

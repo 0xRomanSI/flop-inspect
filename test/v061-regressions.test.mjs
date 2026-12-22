@@ -27,10 +27,10 @@ test('the bundled SDK admits runtime 1014049 and still excludes 1014048', () => 
   for (const [spec, supported] of [[1014047, true], [1014048, false], [1014049, true], [1014050, false]]) {
     const report = runWithFixture(['runtime'], f => { f.chain.specVersion = spec; });
     const bundled = report.data.compatibilityMatrix.find(row => row.basis === 'bundled_sdk_export');
-    assert.equal(bundled.version, '0.17.2');
+    assert.equal(bundled.version, '0.18.0');
     assert.equal(bundled.supported, supported, `spec ${spec}`);
     const cli = report.data.compatibilityMatrix.find(row => row.name === '@flop-labs/cli' && row.basis === 'dependency_range_assumption');
-    assert.equal(cli.version, '0.12.2');
+    assert.equal(cli.version, '0.13.0');
     // Releases that predate 1014049 stay in the matrix with their own allowlist.
     const old = report.data.compatibilityMatrix.find(row => row.name === '@flop-labs/sdk' && row.version === '0.15.0');
     assert.equal(old.supported, spec === 1014047, `0.15.0 on ${spec}`);

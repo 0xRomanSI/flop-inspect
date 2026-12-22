@@ -6,7 +6,7 @@ import { CATALOG_MAX_BYTES } from '../net.mjs';
 
 const FEE_ELEVATED = (PLANCK * 115n) / 100n; // 1.15x
 const FEE_HIGH = PLANCK * 2n; // 2.00x
-// @flop-labs/sdk 0.17.2 and CLI 0.12.2 refuse to open a session above these multipliers unless the caller
+// @flop-labs/sdk 0.18.0 and CLI 0.13.0 refuse to open a session above these multipliers unless the caller
 // overrides maxFeeMultiplierRaw: 50x from runtime 1014049 (whose multiplier is capped at 100x), 5,000x on
 // older runtimes, whose multiplier has no cap (compute-channel/fee-guard.js).
 const SDK_FEE_CAP_SPEC_VERSION = 1_014_049;
@@ -16,7 +16,7 @@ export function sdkDefaultOpenCeiling(specVersion) {
 }
 
 /**
- * The SDK's default pre-open decision for one multiplier observation: SDK 0.17.2
+ * The SDK's default pre-open decision for one multiplier observation: SDK 0.18.0
  * `assertFeeMultiplierWithin` refuses only when a positive ceiling is configured and the observed value
  * exceeds it (equality is admitted). A missing observation is `unknown` here; the SDK itself would skip
  * the check, which does not establish that the open is within policy.
@@ -267,7 +267,7 @@ export async function checkNetwork({ provider, profile, now = Date.now(), light 
         confidence: 'likely',
         origin: 'upstream',
         title: 'Default SDK and CLI session opens are refused at this fee level',
-        summary: `The finalized head nextFeeMultiplier ${policy.head.multiplier}x at block ${policy.head.block} is above the ${policy.sdkDefaultOpenCeiling}x default ceiling that @flop-labs/sdk 0.17.2 and @flop-labs/cli 0.12.2 apply on runtime ${snapshot.specVersion}. With the default policy they refuse to open a new session before anything is submitted, unless the caller overrides maxFeeMultiplierRaw. The SDK reads the value again when it opens, and it can differ by then.`,
+        summary: `The finalized head nextFeeMultiplier ${policy.head.multiplier}x at block ${policy.head.block} is above the ${policy.sdkDefaultOpenCeiling}x default ceiling that @flop-labs/sdk 0.18.0 and @flop-labs/cli 0.13.0 apply on runtime ${snapshot.specVersion}. With the default policy they refuse to open a new session before anything is submitted, unless the caller overrides maxFeeMultiplierRaw. The SDK reads the value again when it opens, and it can differ by then.`,
         evidence: { ...data.feeMultiplier, specVersion: snapshot.specVersion },
         recommendations: [
           'Wait for the multiplier to fall instead of raising the ceiling: recovering a failed session costs more at this level.',

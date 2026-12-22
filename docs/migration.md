@@ -1,5 +1,18 @@
 # Migration guide
 
+## From v0.7.1 to v0.7.2
+
+v0.7.2 adds support for runtime `1014058`. The envelope, `dataContract: 3`, command names, flags and exit codes are unchanged. One field and one finding code are added.
+
+| Area | Change |
+| --- | --- |
+| `runtime`, `check` | On runtime `1014058` the bundled SDK row (`basis: bundled_sdk_export`, now `0.18.0`) is supported and `RUNTIME_SDK_COMPATIBLE` is reported. v0.7.1 reported `RUNTIME_UNSUPPORTED_BY_SDK`. The CLI row is `0.13.0`, the Python row `0.8.0`. |
+| `data.compatibilityMatrix` | New release records: SDK `0.17.2`, CLI `0.12.2`, `flop-sdk` `0.7.2`. |
+| `channel`, `wallet`, `escrow` | Records and closing events read under `1014058` are interpreted on Testnet. Layouts are now qualified per network, and `1014058` is not qualified on Devnet, which still ran `1014057`. `runtimeGate.qualifiedLayouts` lists the versions for the selected network. |
+| `channel`, no record | New finding `CHANNEL_RECORD_COMPACTED`: the channel was closed and the runtime has deleted its record. `CHANNEL_NOT_FOUND` has confidence `unknown` when that could not be checked. |
+| `data.channel.recordCompaction` | New field: `compacted`, `no_tombstone`, `not_supported` or `unknown` for an absent record, otherwise `null`. |
+| Basis strings | Texts that name the SDK version behind a rule now name `0.18.0`. The rules are unchanged. |
+
 ## From v0.7.0 to v0.7.1
 
 v0.7.1 adds support for runtime `1014057`. The envelope, `dataContract: 3`, command names, flags and exit codes are unchanged, and no field is added or removed.

@@ -1,4 +1,4 @@
-// v0.7.1: runtime 1014057 (Testnet block 1497059, Devnet block 6383031) with the bundled SDK 0.17.2.
+// v0.7.1: runtime 1014057 (Testnet block 1497059, Devnet block 6383031) with the then-bundled SDK 0.17.2.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -23,17 +23,20 @@ function runWithFixture(args, edit) {
   return JSON.parse(result.stdout);
 }
 
-test('runtime reports 1014057 as supported by the bundled SDK, CLI and Python rows, and not by the 0.16.0 records', () => {
+test('runtime reports 1014057 as supported by the 0.17.2 records, and not by the 0.16.0 records', () => {
   for (const [spec, supported] of [[1014049, true], [1014050, false], [1014056, false], [1014057, true], [1014058, false]]) {
     const report = runWithFixture(['runtime'], f => { f.chain.specVersion = spec; });
     const row = (name, version) => report.data.compatibilityMatrix.find(r => r.name === name && r.version === version);
     assert.equal(row('@flop-labs/sdk', '0.17.2').supported, supported, `sdk 0.17.2 on ${spec}`);
-    assert.equal(row('@flop-labs/cli', '0.12.2').supported, supported, `cli 0.12.2 on ${spec}`);
-    assert.equal(row('flop-sdk', '0.7.2').supported, supported, `flop-sdk 0.7.2 on ${spec}`);
+    // The 0.12.2 and 0.7.2 rows are release records now: they state an upper limit, not every gap below it.
+    if (spec >= 1014057) {
+      assert.equal(row('@flop-labs/cli', '0.12.2').supported === false, !supported, `cli 0.12.2 on ${spec}`);
+      assert.equal(row('flop-sdk', '0.7.2').supported === false, !supported, `flop-sdk 0.7.2 on ${spec}`);
+    }
     assert.equal(row('@flop-labs/sdk', '0.16.0').supported, spec === 1014049, `sdk 0.16.0 on ${spec}`);
     if (spec > 1014049) assert.equal(row('@flop-labs/cli', '0.11.1').supported, false, `cli 0.11.1 on ${spec}`);
     const codes = report.findings.map(f => f.code);
-    assert.equal(codes.includes('RUNTIME_UNSUPPORTED_BY_SDK'), !supported, `${spec}: ${codes}`);
+    assert.equal(codes.includes('RUNTIME_UNSUPPORTED_BY_SDK'), !supported && spec !== 1014058, `${spec}: ${codes}`);
   }
 });
 
@@ -51,7 +54,7 @@ test('the runtime gate qualifies 1014057 for every semantic operation on both ne
       }
     }
   }
-  assert.equal(LAYOUT_EVIDENCE.testnet['flop-testnet/1014057'], 1497059);
+  assert.deepEqual(LAYOUT_EVIDENCE.testnet['flop-testnet/1014057'], [1497059, 1769694]);
   assert.equal(LAYOUT_EVIDENCE.devnet['tzkv-runtime/1014057'], 6383031);
 });
 

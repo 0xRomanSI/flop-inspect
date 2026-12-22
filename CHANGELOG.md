@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2 · 2026-12-22
+
+A compatibility release for Testnet runtime `1014058` (1.14.58), live since Testnet block 1769695. With v0.7.1, `runtime` and `check` report `RUNTIME_UNSUPPORTED_BY_SDK` and `channel`, `wallet` and `escrow` withhold every semantic conclusion, because the bundled SDK 0.17.2 does not list the runtime. See the [migration guide](docs/migration.md#from-v071-to-v072).
+
+- Bundles `@flop-labs/sdk` 0.18.0, which admits `1014058`. The compatibility matrix assesses `@flop-labs/cli` 0.13.0 and `flop-sdk` 0.8.0 (whose wheel allowlist equals the SDK's), and keeps SDK 0.17.2, CLI 0.12.2 and `flop-sdk` 0.7.2 as release records for `1014057`.
+- Closed channels are no longer reported as never opened once their record is deleted. From `1014058` the runtime deletes a closed record after a retention window of 1,209,600 blocks and leaves a tombstone. `channel` reads it and reports `CHANNEL_RECORD_COMPACTED`; if it cannot be read, `CHANNEL_NOT_FOUND` has confidence `unknown`. No tombstone existed on Testnet at release, so this path is tested with simulated reads and the live decoding of an equivalent storage map.
+- Runtime `1014058` changes no layout FLOP Inspect reads. `scripts/compare-layouts.mjs` found the 18 types read here identical at Testnet blocks 1769694/1769695, and a full recursive comparison of the finalized metadata found only additions besides the version constant.
+- Layouts are qualified per network. Devnet still ran `1014057` at finalized block 6903249, so `1014058` is qualified on Testnet only.
+- The rules cited from the SDK are unchanged in 0.18.0: the deadline code, the 50x (from `1014049`) and 5,000x open ceilings, the readiness and v2-turn refusals and the recovery codes.
+
+Unchanged: the read-only and keyless design, the network allowlists, `dataContract: 3`, command names, flags and exit-code meanings. Test suite: 201 tests, including `test/v072-regressions.test.mjs`.
+
 ## 0.7.1 · 2026-12-17
 
 A compatibility release for Testnet and Devnet runtime `1014057` (1.14.57), live since Testnet block 1497059 and Devnet block 6383031. With v0.7.0, `runtime` and `check` report `RUNTIME_UNSUPPORTED_BY_SDK` and `channel`, `wallet` and `escrow` withhold every semantic conclusion, because the bundled SDK 0.16.0 does not list the runtime. See the [migration guide](docs/migration.md#from-v070-to-v071).

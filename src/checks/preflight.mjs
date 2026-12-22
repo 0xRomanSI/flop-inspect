@@ -11,7 +11,7 @@
 //
 // Recovery: a channel the miner never serves is returned only by a recovery call that the agent pays
 // while the escrow is still held. The modeled opening is a signed-offer open
-// (`openChannelWithOffer` / `openChannelWithProfiledOffer`, SDK 0.17.2 `offerOpenCall`), which creates
+// (`openChannelWithOffer` / `openChannelWithProfiledOffer`, SDK 0.18.0 `offerOpenCall`), which creates
 // the channel in `Open`; its unserved-path recovery is `computeChannel.timeout`. `expireForceOpen`
 // recovers a force-opened channel in `PendingAck`, a different opening that is not modeled, so its quote
 // is informative only and never stands in for the timeout quote. A wallet that can open but not recover
@@ -220,7 +220,7 @@ export async function assessPreflight({ provider, address = null, offers = [], b
     feeCeiling: feePolicy,
     headMultiplier: feeMultiplier?.head?.multiplier ?? null, headBlock: feeMultiplier?.head?.block ?? null,
     ceiling: feeMultiplier?.sdkDefaultOpenCeiling ?? null,
-    basis: 'finalized head multiplier against the default @flop-labs/sdk 0.17.2 ceiling for the finalized runtime',
+    basis: 'finalized head multiplier against the default @flop-labs/sdk 0.18.0 ceiling for the finalized runtime',
   };
   const policyText = feePolicy === 'refused'
     ? ` With its default fee ceiling (${defaultClientPolicy.ceiling}x), the SDK would refuse this open now: the finalized head multiplier is ${defaultClientPolicy.headMultiplier}x.`

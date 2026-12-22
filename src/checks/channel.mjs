@@ -81,6 +81,8 @@ export async function checkChannel({
     finalizedBlock: finalized.toString(),
     voucherCutoffBlock: text(snapshot.voucherCutoffBlock),
     onChainState: ch.state,
+    // Only for an absent record: whether the runtime left a tombstone for a closed, compacted channel.
+    recordCompaction: ch.recordCompaction ?? null,
     evidenceBasis: provider.sourceMode === 'live' ? 'rpc_observation' : 'fixture',
     authenticatedFinality: false,
     agent: ch.agent ?? null,
@@ -212,11 +214,24 @@ export async function checkChannel({
       evidence: data.channel,
       recommendations: ['Check `flop-inspect runtime`, and retry with a release that qualifies this runtime.'],
     });
-  } else if (ch.state === 'Absent') {
+  } else if (ch.state === 'Absent' && ch.recordCompaction === 'compacted') {
     push({
-      code: 'CHANNEL_NOT_FOUND', severity: 'warn', confidence: 'confirmed',
+      code: 'CHANNEL_RECORD_COMPACTED', severity: 'warn', confidence: 'confirmed',
+      title: 'The channel was closed and its record has been compacted',
+      summary: 'No record at the finalized head, but the runtime holds a tombstone for this ID (`UsedChannelIds`). It writes one when it deletes the record of a closed channel after the retention window. The closing outcome, payment and refund are not established by the tombstone.',
+      evidence: data.channel,
+      recommendations: ['Pass the closing block via --at-block <height>, with an RPC that serves historical state, to confirm the outcome.'],
+    });
+  } else if (ch.state === 'Absent') {
+    const unknown = ch.recordCompaction === 'unknown';
+    push({
+      code: 'CHANNEL_NOT_FOUND', severity: 'warn', confidence: unknown ? 'unknown' : 'confirmed',
       title: 'No channel record at the finalized head',
-      summary: 'No record at the finalized head. Channel records persist after close on this runtime, so the ID was not opened on this network or is not yet finalized.',
+      summary: unknown
+        ? 'No record at the finalized head, and the tombstone of closed, compacted channels could not be read. The ID was not opened on this network, is not yet finalized, or was closed and compacted.'
+        : `No record at the finalized head. ${ch.recordCompaction === 'no_tombstone'
+          ? 'This runtime leaves a tombstone when it deletes a closed record, and there is none for this ID'
+          : 'Channel records persist after close on this runtime'}, so the ID was not opened on this network or is not yet finalized.`,
       evidence: { ...data.channel, legacyCode: 'CHANNEL_ABSENT_UNVERIFIED' },
       recommendations: ['Check the channel ID and the network profile, then retry after the opening block is finalized.'],
     });

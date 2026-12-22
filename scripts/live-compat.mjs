@@ -38,14 +38,20 @@ if (network === 'testnet') {
   // A Closed reference channel must be located and resolved without --at-block. A genesis change
   // invalidates the reference data, which is reported separately from a regression.
   const ref = { id: '0x9c53dab1227ed20567f9cd8ca2ed14dfeb1fca7bfdab9a75cb0fda5ed5f992f4', block: '757492' };
-  const closed = spawnSync(process.execPath, [entry, 'channel', ref.id, '--network', network, '--timeout', '20000',
-    '--output', 'agent'], { encoding: 'utf8', timeout: 120_000 });
-  assert.ifError(closed.error);
-  const channel = JSON.parse(closed.stdout);
+  const readReference = extra => {
+    const closed = spawnSync(process.execPath, [entry, 'channel', ref.id, '--network', network, '--timeout', '20000',
+      '--output', 'agent', ...extra], { encoding: 'utf8', timeout: 120_000 });
+    assert.ifError(closed.error);
+    return JSON.parse(closed.stdout);
+  };
+  let channel = readReference([]);
+  // From runtime 1014058 the closed record is deleted after the retention window; its block still proves the outcome.
+  const compacted = channel.findings.some(f => f.code === 'CHANNEL_RECORD_COMPACTED');
+  if (compacted) channel = readReference(['--at-block', ref.block]);
   if (channel.findings.some(f => f.code === 'GENESIS_MISMATCH' || f.code === 'CHANNEL_NOT_FOUND')) {
     throw new Error('Reference data invalid after a Testnet genesis change: update test/helpers/reference-cases.mjs.');
   }
-  assert.equal(channel.data.channel?.onChainState, 'Closed');
+  assert.equal(channel.data.channel?.onChainState, compacted ? 'Absent' : 'Closed');
   assert.equal(channel.data.terminalProof?.block, ref.block, 'Closing block of the reference channel not located');
   assert.ok(channel.findings.some(f => f.code === 'CHANNEL_SETTLED_CONFIRMED'), 'Reference settlement not confirmed');
   assert.match(report.data.wallet?.agentVoucherRaw ?? '', /^\d+$/, 'Finalized Testnet voucher balance unavailable');

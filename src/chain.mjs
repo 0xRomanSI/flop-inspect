@@ -166,13 +166,28 @@ export async function readWalletState(at, address, voucherAssetHex = null) {
 
 export const CHANNEL_STATES = ['Open', 'Settling', 'Closed', 'PendingAck'];
 
+/**
+ * Why a channel ID has no record. From runtime 1014058 a Closed record is deleted after the retention
+ * window and leaves a `UsedChannelIds` tombstone; older runtimes keep every record.
+ * 'compacted' | 'no_tombstone' | 'not_supported' (runtime without tombstones) | 'unknown' (read failed).
+ */
+async function readCompaction(at, idBytes) {
+  const tombstones = at.query.computeChannel.usedChannelIds;
+  if (!tombstones) return 'not_supported';
+  try {
+    return (await tombstones(idBytes)).isSome ? 'compacted' : 'no_tombstone';
+  } catch {
+    return 'unknown';
+  }
+}
+
 /** Read on-chain computeChannel state (and optional pinned ChannelPricePerGn) at finalized head. */
 export async function readChannelState(at, channelIdHex) {
   const idBytes = hexToU8a(channelIdHex);
   if (!at.query.computeChannel?.channels) throw new TransportReadError('ComputeChannel storage is unavailable in this runtime.', 'STORAGE_UNAVAILABLE');
   const raw = await at.query.computeChannel.channels(idBytes);
   if (raw.isNone) {
-    return { state: 'Absent', channelId: channelIdHex };
+    return { state: 'Absent', channelId: channelIdHex, recordCompaction: await readCompaction(at, idBytes) };
   }
   const ch = raw.unwrap();
   const state = ch.state;
@@ -717,7 +732,7 @@ export async function locateTerminalBlock(api, channelIdHex, fromBlock, finalize
 }
 
 /**
- * The per-G_n price a spot channel opened at this block would pin, with @flop-labs/sdk 0.17.2
+ * The per-G_n price a spot channel opened at this block would pin, with @flop-labs/sdk 0.18.0
  * `readModelPricePerGn` semantics: a runtime without price pins settles at the legacy rate 1; on a
  * pinning runtime a positive market price is pinned, a zero price is refused by the chain, and a
  * missing market row leaves the pallet's fallback unpredictable from exposed state.
@@ -1269,7 +1284,7 @@ export function createFixtureProvider(fixture, { profile } = {}) {
       const id = channelId.toLowerCase();
       const ch = fixture.channels?.[id] ?? (fixture.channel?.channelId?.toLowerCase() === id ? fixture.channel : null);
       if (!ch || ch.state === 'Absent') {
-        return { state: 'Absent', channelId: id };
+        return { state: 'Absent', channelId: id, recordCompaction: ch?.recordCompaction ?? 'not_supported' };
       }
       return {
         channelId: id,
